@@ -7783,6 +7783,7 @@ def _rob_copy_month_metrics_by_label(
     col_map,
     labels=_ROB_BASE_METRIC_LABELS,
     allow_formulas=True,
+    clear_missing=False,
 ):
     """Copy ROB values by month + metric label, never by physical row."""
     if src_ws is None or dst_ws is None:
@@ -7803,6 +7804,8 @@ def _rob_copy_month_metrics_by_label(
         for src_col, dst_col in col_map.items():
             value = src_ws.cell(sr, src_col).value
             if value is None or is_datelike(value):
+                if clear_missing:
+                    _rob_set_value(dst_ws, dr, dst_col, None)
                 continue
             if is_formula(str(value)) and not allow_formulas:
                 continue
@@ -7907,8 +7910,8 @@ def _rob_copy_secondary_by_label(src_ws, dst_ws, month_idx):
             continue
 
         value = src_ws.cell(sr, 7).value  # G = source-year Group NPU
-        if value is None or is_datelike(value):
-            continue
+        if value is None or value == '' or is_datelike(value):
+            value = None
         value = _rob_formula_for_destination(
             value, src_ws, sr, 7, dst_ws, dr, 8
         )
@@ -8543,6 +8546,7 @@ def _fill_rob_sheet(
                     month_idx,
                     {2: 2, 3: 3, 4: 4, 5: 5},
                     allow_formulas=True,
+                    clear_missing=(tracked_year == target_month.year),
                 )
             else:
                 _rob_link_month_metrics_to_wk_one(
@@ -8570,6 +8574,7 @@ def _fill_rob_sheet(
                     month_idx,
                     ly_to_new,
                     allow_formulas=True,
+                    clear_missing=(tracked_year == target_month.year),
                 )
                 _rob_copy_secondary_by_label(
                     ly_ws,
@@ -8612,6 +8617,7 @@ def _fill_rob_sheet(
             month_idx,
             ly_to_new,
             allow_formulas=True,
+            clear_missing=(tracked_year == target_month.year),
         )
         _rob_copy_secondary_by_label(
             ly_ws,
@@ -8842,6 +8848,7 @@ def _rob_copy_budget_reference_columns(source_wb, dest_wb, cols=(9, 10)):
                         continue
 
                     dst_ws.cell(dst_row, col).value = value
+                    dst_ws.cell(dst_row, col)._style = copy(src_ws.cell(src_row, col)._style)
                     copied += 1
 
     return copied
@@ -9188,8 +9195,8 @@ def _snt_current_year_wk1_rollover_repair(
                     if not sr or not dr:
                         continue
                     value = history.cell(sr, 7).value
-                    if value is None or is_datelike(value):
-                        continue
+                    if value is None or value == '' or is_datelike(value):
+                        value = None
                     translated = _rob_formula_for_destination(
                         value, history, sr, 7, dest, dr, 8
                     )
@@ -9447,6 +9454,7 @@ def _hilton_normal_year_month_setup_from_close(
                                 f"='wk one'!{get_column_letter(col)}{sr}")
                     else:
                         _rob_set_value(ws, dr, 7, None)
+                        _rob_set_value(ws, dr, 8, None)
 
     _set_rob_year_headers(destination, year)
     err = _fill_rob_prev_table(
@@ -9473,7 +9481,7 @@ def _hilton_normal_year_month_setup_from_close(
         f'Hilton NORMAL {year} rollover used ONLY {completed_week} of '
         f'{prev_month:02d}/{year} normal ROB (not a 2027 file).',
         f'Carried {transferred} cached base inputs into Week 1.',
-        'Future weeks remain unreported; November STLY snapshots are NOT '
+        'Future weeks remain unreported; STLY snapshots are not '
         'invented or sourced from a next-year ROB.',
         f'Week 1 pickup formula: {_pickup_formula}.',
     ]
@@ -9585,7 +9593,7 @@ def _hilton_normal_revenue_room_nights_from_prior_year(
                         )
                     dst.cell(dr,dst_col).value = value
                     written += 1
-                if month_index >= target_month.month-2:
+                if (week_name == 'wk one' and month_index >= target_month.month-2) or month_index >= target_month.month-1:
                     # Keep October onward E blank in new November report.
                     # The previous October closing figures are still used
                     # in the separate hidden pickup baseline table.
@@ -9599,7 +9607,166 @@ def _hilton_normal_revenue_room_nights_from_prior_year(
             row = rob_month_blocks(wk1).get(month_index,{}).get(metric)
             if row is None or wk1.cell(row,5).value is not None:
                 raise ValueError(f'new-month E clearing failed for {metric} {month_index+1}')
-    return f'Hilton normal ROB Revenue/Room Nights corrected: {written} historical B:D cells from normal {expected_source_year} ROB in {reportable_weeks} comparable weeks; October onward current-year E cleared.'
+    return f'Hilton normal ROB Revenue/Room Nights corrected: {written} historical B:D cells from normal {expected_source_year} ROB in {reportable_weeks} comparable weeks; opening current-year E cleared; later closed-month links preserved.'
+
+
+def _rob_finalize_month_date_chains(workbook, allowed_sheets=None):
+    """All month headers on a week tab use that tab's reporting date.
+
+    Resolve rows by month labels, including permanent-room layouts. Rebuild
+    stale literals and wrong links; retain equivalent existing SUM links.
+    The first header (and its blank current-year date) remains authoritative.
+    """
+    for name in ROB_SHEETS:
+        if name not in workbook.sheetnames:
+            continue
+        if allowed_sheets is not None and name not in allowed_sheets:
+            continue
+        ws = workbook[name]
+        headers = sorted(_rob_month_header_rows(ws).values())
+        for previous_row, row in zip(headers, headers[1:]):
+            for col in range(2, 6):
+                link = f'{get_column_letter(col)}{previous_row}'
+                if name != 'wk one' and ws.cell(row, col).value == f'=SUM({link})':
+                    continue
+                _rob_set_value(ws, row, col, f'={link}', number_format='mm-dd-yy')
+
+
+def _hilton_normal_group_history_from_prior_year(destination, historical, target_month):
+    """Complete normal-year history without replacing WK1 opening group OTB.
+
+    The just-closed month's WK1 historical groups use the comparable ROB's
+    WK1 final figures. Active/future months in subsequent weeks use each
+    matched historical week, including month-end week five. Current-year
+    E/G start blank; later closed-month E inputs continue to link to WK1.
+    """
+    target_idx = target_month.month - 1
+    first = destination['wk one']
+    first_blocks = rob_month_blocks(first)
+    historical_first = historical['wk one']
+    for name in ROB_SHEETS:
+        if name not in destination.sheetnames or name not in historical.sheetnames:
+            continue
+        dst, src = destination[name], historical[name]
+        asof = _rob_valid_date(src['E4'].value)
+        matched = asof is not None and (asof.year, asof.month) == (
+            target_month.year - 1, target_month.month)
+        if name != 'wk one' and not matched:
+            continue
+        blocks = rob_month_blocks(dst)
+        source_blocks = rob_month_blocks(src)
+        for month_idx, labels in blocks.items():
+            if name == 'wk one':
+                # Closed STLY GNPU is not an opening current-month comparison.
+                if month_idx < target_idx:
+                    for label in _ROB_SECONDARY_METRIC_LABELS:
+                        row = labels.get(label)
+                        if row:
+                            cell = dst.cell(row, 8)
+                            if cell.value is not None:
+                                cell.font = copy(dst.cell(row, 7).font)
+                                cell.alignment = copy(dst.cell(row, 7).alignment)
+                            _rob_set_value(dst, row, 8, None)
+                if month_idx >= target_idx - 1:
+                    for label in _ROB_SECONDARY_METRIC_LABELS:
+                        row = labels.get(label)
+                        if row:
+                            for col in (5, 7):
+                                _rob_set_value(dst, row, col, None)
+                if month_idx != target_idx - 1:
+                    continue
+                selected = historical_first
+                selected_labels = rob_month_blocks(selected).get(month_idx, {})
+                metrics = _ROB_SECONDARY_METRIC_LABELS
+            elif month_idx < target_idx:
+                for label in ('revenue', 'room nights'):
+                    row = labels.get(label)
+                    first_row = first_blocks.get(month_idx, {}).get(label)
+                    if row and first_row:
+                        _rob_set_value(dst, row, 5, f"='wk one'!E{first_row}")
+                continue
+            else:
+                selected, selected_labels = src, source_blocks.get(month_idx, {})
+                metrics = (*_ROB_SECONDARY_METRIC_LABELS, 'adr')
+            for label in metrics:
+                sr, dr = selected_labels.get(label), labels.get(label)
+                if not sr or not dr:
+                    continue
+                for sc, dc in ((3, 2), (4, 3), (5, 4)):
+                    if int(float(historical_first.cell(3, sc).value)) != int(float(first.cell(3, dc).value)):
+                        raise ValueError(f'{name}: historical group year mismatch')
+                    value = selected.cell(sr, sc).value
+                    value = _rob_formula_for_destination(value, selected, sr, sc, dst, dr, dc)
+                    _rob_set_value(dst, dr, dc, value)
+            if name == 'wk one':
+                adr_row = labels.get('adr')
+                if adr_row:
+                    for col in (2, 3, 4):
+                        dst.cell(adr_row, col).font = copy(dst.cell(adr_row, 5).font)
+                        dst.cell(adr_row, col).alignment = copy(dst.cell(adr_row, 5).alignment)
+            elif asof.day != calendar.monthrange(asof.year, asof.month)[1]:
+                # Match the existing numeric alignment of the closed blocks.
+                for label in (*_ROB_SECONDARY_METRIC_LABELS, 'revenue', 'room nights', 'adr'):
+                    row = labels.get(label)
+                    if row:
+                        for col in (2, 3, 4):
+                            alignment = copy(dst.cell(row, col).alignment)
+                            alignment.horizontal, alignment.vertical = 'right', 'bottom'
+                            dst.cell(row, col).alignment = alignment
+                            if label == 'adr':
+                                font = copy(dst.cell(row, col).font)
+                                font.color = openpyxl.styles.Color(theme=1)
+                                dst.cell(row, col).font = font
+        if matched:
+            for sc, dc in ((3, 2), (4, 3), (5, 4)):
+                # Use the source's month-end display for older years, and
+                # retain the template's compact latest-year date display.
+                if asof.day == calendar.monthrange(asof.year, asof.month)[1]:
+                    lower_headers = sorted(_rob_month_header_rows(dst).values())[1:]
+                    dst.cell(4, dc).number_format = (
+                        dst.cell(lower_headers[0], dc).number_format
+                        if dc == 4 and lower_headers else src.cell(4, sc).number_format
+                    )
+                    alignment = copy(dst.cell(4, dc).alignment)
+                    alignment.horizontal, alignment.vertical = 'right', 'bottom'
+                    dst.cell(4, dc).alignment = alignment
+    _rob_finalize_month_date_chains(destination, allowed_sheets=[
+        name for name in ROB_SHEETS if name in historical.sheetnames
+        and (_rob_valid_date(historical[name]['E4'].value) is not None)
+        and (_rob_valid_date(historical[name]['E4'].value).year,
+             _rob_valid_date(historical[name]['E4'].value).month) ==
+            (target_month.year - 1, target_month.month)
+    ])
+    for name in ('wk one', 'wk two'):
+        if name in destination.sheetnames and destination[name].column_dimensions['A'].width == 13:
+            destination[name].column_dimensions['A'].width = 12.63
+    # Repair incomplete font records in inherited budget/reference inputs.
+    # Keep complete fonts, borders, fills and number formats from the template.
+    for labels in first_blocks.values():
+        for label in _ROB_BASE_METRIC_LABELS:
+            row = labels.get(label)
+            if not row:
+                continue
+            for col in (9, 10):
+                cell = first.cell(row, col)
+                if cell.font.sz is None:
+                    font = copy(cell.font)
+                    font.sz = 9
+                    font.color = 'FF0000FF'
+                    cell.font = font
+                alignment = copy(cell.alignment)
+                alignment.horizontal = 'right'
+                cell.alignment = alignment
+        for label in _ROB_SECONDARY_METRIC_LABELS:
+            row = labels.get(label)
+            if row and first.cell(row, 8).value is not None and first.cell(row, 8).font.sz is None:
+                font = copy(first.cell(row, 8).font)
+                font.sz = 9
+                first.cell(row, 8).font = font
+                alignment = copy(first.cell(row, 8).alignment)
+                alignment.horizontal = 'right'
+                first.cell(row, 8).alignment = alignment
+    return 'Normal-year historical groups, closed-month links and date chains reconciled.'
 
 
 def _snt_validate_historical_rob(wb, historical_month):
@@ -10095,11 +10262,16 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
                 _historical_ws, new_wb[_sheet],
                 start_month_idx=target_month.month - 1,
             )
+        try:
+            warnings.append(_hilton_normal_group_history_from_prior_year(
+                new_wb, _normal_ly_wb, target_month))
+        except (ValueError, KeyError) as _err:
+            return (None, f'Hilton historical groups not uploaded: {_err}', None, None)
         warnings.append(f'Hilton normal-year STLY GNPU G to H: {_gnpu_count} populated cells.')
         warnings.append(f'Normal prior-year source: {_normal_source_label}')
         warnings.append(_normal_notes)
         warnings.append(
-            f"Verified {_src.title} October-month-end source: "
+            f"Verified {_src.title} {prev_month_dt:%B}-month-end source: "
             f"Revenue {_close_revenue:,.2f}, Room Nights {_close_rooms:,.0f}; "
             f"year {target_month.year}. No following-year ROB was read."
         )
@@ -10692,6 +10864,7 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
     if snt_mode and not hilton_mode and is_fresh_copy and 'wk one' in new_wb.sheetnames:
         new_wb['wk one']['E4'] = None
 
+    _rob_finalize_month_date_chains(new_wb)
     _emit_rob_setup_progress(progress_callback, 0.93, "Saving and uploading workbook...")
     strip_tables(new_wb)
     out = io.BytesIO()
