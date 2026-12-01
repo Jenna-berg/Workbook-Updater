@@ -5707,6 +5707,8 @@ def _rob_explicit_tracking_year(filename):
     match = re.match(r"^\s*(20\d{2})\s+ROB\b", name)
     if match is None:
         match = re.search(r"\bROB\s+(20\d{2})\b", name)
+    if match is None:
+        match = re.match(r"^\s*(20\d{2})\s+(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\s*20\d{2}\s+ROB\b", name)
     return int(match.group(1)) if match else None
 
 
@@ -8848,7 +8850,6 @@ def _rob_copy_budget_reference_columns(source_wb, dest_wb, cols=(9, 10)):
                         continue
 
                     dst_ws.cell(dst_row, col).value = value
-                    dst_ws.cell(dst_row, col)._style = copy(src_ws.cell(src_row, col)._style)
                     copied += 1
 
     return copied
@@ -9128,6 +9129,8 @@ def _snt_current_year_wk1_rollover_repair(
     historical_same_month_wb,
     prior_month_last_week,
     target_month,
+    mapped_history_ws=None,
+    mapped_npu_ws=None,
 ):
     """Reconcile SNT current-year WK1 against the comparable prior-year ROB.
 
@@ -9164,7 +9167,8 @@ def _snt_current_year_wk1_rollover_repair(
         # Preserve the actual source ADR value/formula (including manually
         # entered numeric ADRs) rather than imposing a generic formula.
         for mi in range(max(0, previous_index), 12):
-            src_labels = hist_blocks.get(mi, {})
+            selected = (mapped_history_ws if mi > previous_index and mapped_history_ws is not None else history)
+            src_labels = rob_month_blocks(selected).get(mi, {})
             dst_labels = dest_blocks.get(mi, {})
             for metric in ('revenue', 'room nights', 'adr',
                            'group rms sold', 'group rm rev', 'group rm adr'):
@@ -9172,11 +9176,11 @@ def _snt_current_year_wk1_rollover_repair(
                 if not sr or not dr:
                     continue
                 for sc, dc in ((3, 2), (4, 3), (5, 4)):
-                    original = history.cell(sr, sc).value
+                    original = selected.cell(sr, sc).value
                     if original is None or is_datelike(original):
                         continue
                     translated = _rob_formula_for_destination(
-                        original, history, sr, sc, dest, dr, dc
+                        original, selected, sr, sc, dest, dr, dc
                     )
                     if _rob_set_value(dest, dr, dc, translated):
                         historical_cells += 1
@@ -9194,11 +9198,13 @@ def _snt_current_year_wk1_rollover_repair(
                     sr, dr = src_labels.get(metric), dst_labels.get(metric)
                     if not sr or not dr:
                         continue
-                    value = history.cell(sr, 7).value
+                    npu_source = mapped_npu_ws if mapped_npu_ws is not None else selected
+                    npu_row = rob_month_blocks(npu_source).get(mi, {}).get(metric)
+                    value = npu_source.cell(npu_row, 7).value if npu_row else None
                     if value is None or value == '' or is_datelike(value):
                         value = None
                     translated = _rob_formula_for_destination(
-                        value, history, sr, 7, dest, dr, 8
+                        value, npu_source, npu_row or sr, 7, dest, dr, 8
                     )
                     if _rob_set_value(dest, dr, 8, translated):
                         stly_cells += 1
@@ -9740,23 +9746,8 @@ def _hilton_normal_group_history_from_prior_year(destination, historical, target
     for name in ('wk one', 'wk two'):
         if name in destination.sheetnames and destination[name].column_dimensions['A'].width == 13:
             destination[name].column_dimensions['A'].width = 12.63
-    # Repair incomplete font records in inherited budget/reference inputs.
-    # Keep complete fonts, borders, fills and number formats from the template.
+    # Only GNPU fonts are repaired; I/J always retain the master styles.
     for labels in first_blocks.values():
-        for label in _ROB_BASE_METRIC_LABELS:
-            row = labels.get(label)
-            if not row:
-                continue
-            for col in (9, 10):
-                cell = first.cell(row, col)
-                if cell.font.sz is None:
-                    font = copy(cell.font)
-                    font.sz = 9
-                    font.color = 'FF0000FF'
-                    cell.font = font
-                alignment = copy(cell.alignment)
-                alignment.horizontal = 'right'
-                cell.alignment = alignment
         for label in _ROB_SECONDARY_METRIC_LABELS:
             row = labels.get(label)
             if row and first.cell(row, 8).value is not None and first.cell(row, 8).font.sz is None:
@@ -9769,21 +9760,154 @@ def _hilton_normal_group_history_from_prior_year(destination, historical, target
     return 'Normal-year historical groups, closed-month links and date chains reconciled.'
 
 
-def _snt_validate_historical_rob(wb, historical_month):
+def _rob_tracking_year(wb):
+    """The revenue year is E3; E4 is the independent snapshot calendar date."""
+    if wb is None or 'wk one' not in wb.sheetnames:
+        return None
+    try:
+        return int(float(wb['wk one']['E3'].value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _resolve_snt_normal_rob(service, hotel_id, hotel_name, month_date):
+    """Resolve a normal ROB by tracked year and snapshot period, not dates alone.
+
+    Try the existing cached lookup first, then siblings in the exact month
+    folder. A dated 2026 forecast filed in December 2025 is never the normal
+    December 2025 ROB, even when Drive happens to return it first.
+    """
+    result, error = _resolve_drive_workbook_session_cached(
+        service, hotel_id, hotel_name, 'ROB', month_date)
+    candidates = [result] if result else []
+    checked, rejected = set(), []
+
+    def valid(candidate):
+        if not candidate or candidate[0] in checked:
+            return False
+        checked.add(candidate[0])
+        try:
+            wb = _get_openpyxl_workbook_cached(service, candidate[0], data_only=True)
+            ok, reason = _snt_validate_historical_rob(wb, month_date)
+            if ok:
+                return True
+            rejected.append(f'{candidate[1]}: {reason}')
+        except Exception as exc:
+            rejected.append(f'{candidate[1]}: {exc}')
+        return False
+
+    for candidate in candidates:
+        if valid(candidate):
+            return candidate, None
+    rev_id, _ = _find_rev_reports_folder_for_year(
+        service, hotel_id, str(month_date.year), month_date.strftime('%b%Y').upper())
+    if rev_id:
+        folder_id, _ = _find_month_folder_under_rev(
+            service, rev_id, str(month_date.year), month_date.strftime('%b%Y').upper(),
+            month_date, hotel_name)
+        if folder_id:
+            files = _drive_excel_children_cached(service, folder_id, include_google_sheets=True)
+            for item in files:
+                name = str(item.get('name', ''))
+                if 'ROB' not in name.upper() or re.search(r'\b(MASTER|BACKUP|COPY|ARCHIVE)\b', name, re.I):
+                    continue
+                explicit = _rob_explicit_tracking_year(name)
+                if explicit is not None and explicit != month_date.year:
+                    continue
+                candidate = (item['id'], name)
+                if valid(candidate):
+                    _cache_drive_workbook_resolution(
+                        hotel_id, hotel_name, 'ROB', month_date, candidate[0], candidate[1])
+                    return candidate, None
+    return None, (f'No normal {month_date:%b %Y} ROB with E3={month_date.year}. '
+                  + ('; '.join(rejected) if rejected else str(error or 'No matching file.')))
+
+
+def _rob_restore_master_budget_formats(master_wb, destination):
+    """Restore only I/J styles, leaving budget values and formulas unchanged."""
+    for name in ROB_SHEETS:
+        if name not in master_wb.sheetnames or name not in destination.sheetnames:
+            continue
+        src, dst = master_wb[name], destination[name]
+        src_blocks, dst_blocks = rob_month_blocks(src), rob_month_blocks(dst)
+        src_headers, dst_headers = _rob_month_header_rows(src), _rob_month_header_rows(dst)
+        mapped = {}
+        for month_idx, dest_labels in dst_blocks.items():
+            if month_idx in src_headers and month_idx in dst_headers:
+                mapped[dst_headers[month_idx]] = src_headers[month_idx]
+            for label, dr in dest_labels.items():
+                sr = src_blocks.get(month_idx, {}).get(label)
+                if sr:
+                    mapped[dr] = sr
+        for row in range(1, max(src.max_row, dst.max_row) + 1):
+            sr = mapped.get(row)
+            if sr is None and dst.cell(row, 1).value == src.cell(row, 1).value:
+                sr = row
+            if sr is None:
+                continue
+            for col in (9, 10):
+                if _rob_cell_is_writable(dst, row, col):
+                    source_cell, dest_cell = src.cell(sr, col), dst.cell(row, col)
+                    # Style IDs are workbook-local; copy components so custom
+                    # number formats and fonts are registered in the destination.
+                    for attr in ('font', 'fill', 'border', 'alignment', 'protection'):
+                        setattr(dest_cell, attr, copy(getattr(source_cell, attr)))
+                    dest_cell.number_format = source_cell.number_format
+                    dest_cell.quotePrefix = source_cell.quotePrefix
+                    dest_cell.pivotButton = source_cell.pivotButton
+
+
+def _rob_restore_existing_budget_formats(service, hotel_id, tracked_year, workbook, warnings):
+    """Existing files may contain I/J styling from an older builder version."""
+    try:
+        master_id, master_name = find_rob_master(service, hotel_id, tracked_year)
+        if not master_id:
+            raise ValueError(master_name)
+        master = _get_openpyxl_workbook_cached(service, master_id, data_only=False)
+        _rob_restore_master_budget_formats(master, workbook)
+        warnings.append(f'I/J formatting retained from {master_name}; no budget styling applied.')
+    except Exception as exc:
+        warnings.append(f'I/J master formatting could not be restored: {exc}; existing styles retained.')
+
+
+def _snt_validate_historical_rob(wb, historical_month, tracked_year=None):
     """Validate a same-month prior-year SNT ROB without conflating E3 and E4.
 
-    E3 identifies the tracked revenue year, which can be NEXT year in a
-    historical workbook; E4 records the actual weekly snapshot date.
+    E3 must equal the requested revenue year. E4 separately identifies
+    when that forecast snapshot was prepared. A next-year track dated in
+    the prior year is accepted only when that track was explicitly requested.
     Require real ROB revenue and evidence of the intended historical period.
     Never accept a workbook solely on a filename or a permissive year heading.
     Returns (valid, reason).
     """
     if wb is None or 'wk one' not in wb.sheetnames:
         return False, 'historical ROB has no wk one'
+    expected_year = historical_month.year if tracked_year is None else tracked_year
+    actual_year = _rob_tracking_year(wb)
+    if actual_year != expected_year:
+        return False, (f'wrong ROB family: E3={actual_year!r}, expected {expected_year}; '
+                       'a snapshot date does not identify the tracked revenue year')
     ws = wb['wk one']
-    blocks = rob_month_blocks(ws)
-    revenue_rows = [b.get('revenue') for b in blocks.values() if b.get('revenue')]
-    if not any(ws.cell(r, 5).value is not None for r in revenue_rows):
+    for col, expected in zip(range(2, 6), range(expected_year - 3, expected_year + 1)):
+        try:
+            actual = int(float(ws.cell(3, col).value))
+        except (TypeError, ValueError):
+            actual = None
+        if actual != expected:
+            return False, (f'inconsistent historical year stack: '
+                           f'{get_column_letter(col)}3={actual!r}, expected {expected}')
+    # Stream once: repeated ws.cell calls on a read-only historical workbook
+    # reparse its worksheet XML on each access.
+    in_month = False
+    has_revenue = False
+    for row in ws.iter_rows(min_row=1, max_row=260, min_col=1, max_col=5, values_only=True):
+        label = str(row[0] or '').strip().lower()
+        if len(label) <= 12 and label[:3] in _MONTH_LABELS:
+            in_month = True
+        elif in_month and label == 'revenue' and row[4] is not None:
+            has_revenue = True
+            break
+    if not has_revenue:
         return False, 'historical WK1 has no column E Revenue data'
 
     # The as-of dates identify the reporting *snapshot*. E3 is NOT a
@@ -9954,8 +10078,8 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
         _required = (("previous-month", _prev_month), ("historical", _ly_month))
         _preflight_problems = []
         for _role, _month in _required:
-            _resolved, _problem = _resolve_drive_workbook_session_cached(
-                service, hotel_id, hotel_name, "ROB", _month
+            _resolved, _problem = _resolve_snt_normal_rob(
+                service, hotel_id, hotel_name, _month
             )
             if not _resolved:
                 _preflight_problems.append(
@@ -10098,6 +10222,29 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
                         if _value is not None:
                             _snt_live_wk1[f'G{_r}'] = _value
 
+    _snt_live_other_weeks = {}
+    if snt_mode and not hilton_mode and not is_fresh_copy:
+        for _name in ROB_SHEETS[1:]:
+            if _name not in new_wb.sheetnames:
+                continue
+            _ws = new_wb[_name]
+            _date = _rob_valid_date(_ws['E4'].value)
+            if _date is None or (_date.year, _date.month) != (target_month.year, target_month.month):
+                continue
+            _saved = {'E4': _ws['E4'].value}
+            for _mi, _labels in rob_month_blocks(_ws).items():
+                if _mi < target_month.month - 1:
+                    continue
+                for _metric in _ROB_BASE_METRIC_LABELS:
+                    _row = _labels.get(_metric)
+                    if _row:
+                        _saved[f'E{_row}'] = _ws.cell(_row, 5).value
+                for _metric in _ROB_SECONDARY_METRIC_LABELS:
+                    _row = _labels.get(_metric)
+                    if _row:
+                        _saved[f'G{_row}'] = _ws.cell(_row, 7).value
+            _snt_live_other_weeks[_name] = _saved
+
     _set_rob_year_headers(
         new_wb,
         target_month.year,
@@ -10116,8 +10263,10 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
 
     _emit_rob_setup_progress(progress_callback, 0.32, "Loading previous-month ROB...")
     prev_month_dt = (target_month - datetime.timedelta(days=1)).replace(day=1)
-    prev_result, prev_err = _resolve_drive_workbook_session_cached(
-        service, hotel_id, hotel_name, "ROB", prev_month_dt
+    prev_result, prev_err = (
+        _resolve_snt_normal_rob(service, hotel_id, hotel_name, prev_month_dt)
+        if snt_mode and not hilton_mode else
+        _resolve_drive_workbook_session_cached(service, hotel_id, hotel_name, "ROB", prev_month_dt)
     )
     prev_wb = None
     prev_wb_formulas = None
@@ -10174,6 +10323,9 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
             "Budget/reference carry-forward skipped because the previous "
             "live ROB could not be loaded."
         )
+
+    if not is_fresh_copy:
+        _rob_restore_existing_budget_formats(service, hotel_id, target_month.year, new_wb, warnings)
 
     # 2026/current-year Hilton monthly creation is an independent workflow.
     # The 2027 builder uses separate historical seed logic and is untouched.
@@ -10342,8 +10494,10 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
 
     _emit_rob_setup_progress(progress_callback, 0.44, "Loading comparable prior-year ROBs...")
     ly_month_dt = target_month.replace(year=target_month.year - 1)
-    ly_result, ly_err = _resolve_drive_workbook_session_cached(
-        service, hotel_id, hotel_name, "ROB", ly_month_dt
+    ly_result, ly_err = (
+        _resolve_snt_normal_rob(service, hotel_id, hotel_name, ly_month_dt)
+        if snt_mode and not hilton_mode else
+        _resolve_drive_workbook_session_cached(service, hotel_id, hotel_name, "ROB", ly_month_dt)
     )
     ly_wb = None
     ly_wb_formulas = None
@@ -10379,12 +10533,10 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
     next_ly_month_dt = (
         ly_month_dt + datetime.timedelta(days=32)
     ).replace(day=1)
-    next_ly_result, next_ly_err = _resolve_drive_workbook_session_cached(
-        service,
-        hotel_id,
-        hotel_name,
-        "ROB",
-        next_ly_month_dt,
+    next_ly_result, next_ly_err = (
+        _resolve_snt_normal_rob(service, hotel_id, hotel_name, next_ly_month_dt)
+        if snt_mode and not hilton_mode else
+        _resolve_drive_workbook_session_cached(service, hotel_id, hotel_name, "ROB", next_ly_month_dt)
     )
     next_ly_wb = None
     next_ly_wb_formulas = None
@@ -10420,12 +10572,10 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
     next2_ly_month_dt = (
         next_ly_month_dt + datetime.timedelta(days=32)
     ).replace(day=1)
-    next2_ly_result, next2_ly_err = _resolve_drive_workbook_session_cached(
-        service,
-        hotel_id,
-        hotel_name,
-        "ROB",
-        next2_ly_month_dt,
+    next2_ly_result, next2_ly_err = (
+        _resolve_snt_normal_rob(service, hotel_id, hotel_name, next2_ly_month_dt)
+        if snt_mode and not hilton_mode else
+        _resolve_drive_workbook_session_cached(service, hotel_id, hotel_name, "ROB", next2_ly_month_dt)
     )
     next2_ly_wb = None
     next2_ly_wb_formulas = None
@@ -10491,9 +10641,8 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
     _history_seed_wb = ly_wb_formulas if ly_wb_formulas is not None else ly_wb
     if _history_seed_wb is not None:
         for _sheet_name in ROB_SHEETS:
-            # The corrected SNT new-month example initializes WK1 only;
-            # later week tabs are filled by their own weekly update. Do not
-            # pre-seed or rewrite future SNT weeks during monthly setup.
+            # Seed SNT WK1 only here. Later tabs are populated below from
+            # their date-selected snapshots, rather than same-named tabs.
             if snt_mode and not hilton_mode and _sheet_name != ROB_SHEETS[0]:
                 continue
             if (
@@ -10618,13 +10767,11 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
 
     wk_one_name = ROB_SHEETS[0]
     filled_stly_sheets = set()
+    _snt_first_history = None
+    _snt_first_npu = None
 
     for sheet_name in ROB_SHEETS:
         if sheet_name not in new_wb.sheetnames:
-            continue
-        if snt_mode and not hilton_mode and sheet_name != ROB_SHEETS[0]:
-            # SNT future weeks are not yet used; leave them unchanged.
-            # Date-first STLY mapping remains available to weekly updates.
             continue
 
         new_ws = new_wb[sheet_name]
@@ -10641,7 +10788,7 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
         # from data-only workbooks for reliable snapshot dates, but the actual
         # historical B:D copy must use the formula-preserving counterpart so
         # Oct-Dec formulas/values are not lost when cached results are absent.
-        if hilton_mode and stly_snap is not None:
+        if (hilton_mode or snt_mode) and stly_snap is not None:
             _src_label = stly_snap.get("workbook_label")
             _src_sheet = stly_snap.get("sheet_name")
             _formula_wb = None
@@ -10659,13 +10806,34 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
         # STLY week match is unavailable. Fall back only for that missing case:
         # first to the same-named week tab in the prior-year ROB, then to the
         # closest later prior-year ROBs already loaded above.
-        if ly_ws is None:
+        if ly_ws is None and not snt_mode:
             for candidate_wb in (ly_wb, next_ly_wb, next2_ly_wb):
                 if candidate_wb and sheet_name in candidate_wb.sheetnames:
                     ly_ws = candidate_wb[sheet_name]
                     break
 
         if ly_ws is None:
+            if snt_mode and sheet_name != wk_one_name:
+                for _mi in range(target_month.month - 1):
+                    _rob_link_month_metrics_to_wk_one(new_ws, new_wb[wk_one_name], _mi)
+                    _rob_link_group_npu_to_wk_one(new_ws, new_wb[wk_one_name], _mi)
+                # No dated source remains for this tab: clear unverified
+                # template inputs while retaining completed-month WK1 links.
+                for _mi in range(target_month.month - 1, 12):
+                    _labels = rob_month_blocks(new_ws).get(_mi, {})
+                    for _metric in _ROB_BASE_METRIC_LABELS:
+                        _row = _labels.get(_metric)
+                        if _row:
+                            for _col in (2, 3, 4, 5):
+                                _rob_set_value(new_ws, _row, _col, None)
+                    for _metric in _ROB_SECONDARY_METRIC_LABELS:
+                        _row = _labels.get(_metric)
+                        if _row:
+                            for _col in (7, 8):
+                                _rob_set_value(new_ws, _row, _col, None)
+                # An unused week must not retain template historical dates.
+                for _col in (2, 3, 4):
+                    _rob_set_value(new_ws, 4, _col, None)
             warnings.append(
                 f"{sheet_name}: no STLY source week was available; "
                 f"historical totals could not be populated"
@@ -10683,6 +10851,12 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
             tracked_year=target_month.year,
             carry_forward_ws=carry_forward_ws,
         )
+
+        if snt_mode and not hilton_mode and stly_snap is not None:
+            _rob_copy_matched_week_stly_gnpu(
+                stly_snap['worksheet'], new_ws, start_month_idx=target_month.month - 1)
+            if is_wk_one:
+                _snt_first_history, _snt_first_npu = ly_ws, stly_snap['worksheet']
 
         if hilton_mode:
             _hilton_filled = _hilton_backfill_target_month_history(
@@ -10835,7 +11009,8 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
             ly_wb_formulas if ly_wb_formulas is not None else ly_wb
         )
         warnings.extend(_snt_current_year_wk1_rollover_repair(
-            new_wb, _same_month_hist, carry_forward_ws, target_month
+            new_wb, _same_month_hist, carry_forward_ws, target_month,
+            mapped_history_ws=_snt_first_history, mapped_npu_ws=_snt_first_npu,
         ))
         if _snt_live_wk1:
             _live_dest = new_wb['wk one']
@@ -10845,6 +11020,10 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
                 f'SNT existing WK1 live reporting data preserved: '
                 f'{len(_snt_live_wk1)} cells including E4.'
             )
+
+    for _name, _saved in _snt_live_other_weeks.items():
+        for _coordinate, _value in _saved.items():
+            new_wb[_name][_coordinate] = _value
 
     if hilton_mode:
         # The historical seeding stage writes source C:D:E year headings
@@ -10864,6 +11043,14 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
     if snt_mode and not hilton_mode and is_fresh_copy and 'wk one' in new_wb.sheetnames:
         new_wb['wk one']['E4'] = None
 
+    if snt_mode and not hilton_mode:
+        for _name in ROB_SHEETS:
+            if _name not in new_wb.sheetnames:
+                continue
+            _already_live = (bool(_snt_live_wk1) if _name == wk_one_name
+                             else _name in _snt_live_other_weeks)
+            if not _already_live:
+                new_wb[_name]['E4'] = None
     _rob_finalize_month_date_chains(new_wb)
     _emit_rob_setup_progress(progress_callback, 0.93, "Saving and uploading workbook...")
     strip_tables(new_wb)
@@ -10963,6 +11150,7 @@ def _historical_rob_has_required_year(
     file_id,
     historical_year,
     return_bytes=False,
+    snapshot_month=None,
 ):
     """Validate a historical ROB and optionally return its already-downloaded bytes."""
     try:
@@ -10975,30 +11163,12 @@ def _historical_rob_has_required_year(
     except Exception:
         return (False, None) if return_bytes else False
 
-    valid = False
     try:
-        for sheet_name in ROB_SHEETS:
-            if sheet_name not in wb.sheetnames:
-                continue
-            ws = wb[sheet_name]
-            years = []
-            for col in range(2, 6):
-                value = ws.cell(3, col).value
-                try:
-                    year = int(float(value))
-                except Exception:
-                    continue
-                if 2000 <= year <= 2100:
-                    years.append(year)
-
-            if historical_year in years:
-                valid = True
-                break
+        valid = _rob_tracking_year(wb) == historical_year
+        if valid and snapshot_month is not None:
+            valid, _ = _snt_validate_historical_rob(wb, snapshot_month, tracked_year=historical_year)
     finally:
-        try:
-            wb.close()
-        except Exception:
-            pass
+        wb.close()
 
     if return_bytes:
         return valid, (raw if valid else None)
@@ -11166,6 +11336,9 @@ def resolve_historical_rob_for_future_year(
 
         if "ROB" not in n or "MASTER" in n:
             return None
+        explicit = _rob_explicit_tracking_year(name)
+        if explicit is not None and explicit != historical_year:
+            return None
 
         leading = re.match(
             r"^\s*(20\d{2})\s+ROB\b",
@@ -11212,6 +11385,7 @@ def resolve_historical_rob_for_future_year(
                 candidate["id"],
                 historical_year,
                 return_bytes=True,
+                snapshot_month=comparable_month,
             )
             if valid:
                 return (
@@ -11221,58 +11395,7 @@ def resolve_historical_rob_for_future_year(
                     raw,
                 ), rejected
 
-            # Fallback for properties whose historical ROB is real/populated
-            # but does not expose the year in the exact generic header cells.
-            # Only allow this when the filename itself clearly references the
-            # required historical year OR the search is already inside the
-            # comparable prior-year Revenue Reports/month area.
-            name_up = str(
-                candidate.get("name", "")
-            ).upper()
-
-            strong_year_signal = (
-                str(historical_year) in name_up
-                or location_rank >= 700
-            )
-
-            fallback_raw = raw
-            if fallback_raw is None:
-                try:
-                    fallback_raw = _get_workbook_bytes_cached(
-                        service,
-                        candidate["id"],
-                    )
-                except Exception:
-                    fallback_raw = None
-
-            if (
-                strong_year_signal
-                and fallback_raw is not None
-            ):
-                fallback_valid, fallback_reason = (
-                    _validate_generic_historical_rob_structure(
-                        fallback_raw
-                    )
-                )
-
-                if fallback_valid:
-                    return (
-                        candidate["id"],
-                        candidate["name"],
-                        (
-                            f"{source_note} "
-                            f"(accepted by structural historical ROB fallback)"
-                        ),
-                        fallback_raw,
-                    ), rejected
-
-                rejected.append(
-                    f"{candidate['name']} ({fallback_reason})"
-                )
-            else:
-                rejected.append(
-                    candidate["name"]
-                )
+            rejected.append(f"{candidate['name']} (E3 must equal {historical_year})")
 
         return None, rejected
 
@@ -11705,6 +11828,11 @@ def setup_next_year_rob_month(
             f"{hist_err}. Continuing with blank past-year history."
         )
 
+    if hist_wb is None:
+        return (None, f'Next-year ROB not uploaded: a corresponding historical '
+                f'ROB with E3={historical_year} is required. {hist_err or "Unable to load source."}',
+                None, None)
+
     _emit_rob_setup_progress(progress_callback, 0.68, "Mapping historical reporting weeks...")
 
     # Map historical weeks by the reporting cadence already consumed in the
@@ -11830,6 +11958,9 @@ def setup_next_year_rob_month(
     warnings.extend(
         apply_rob_pickup_wow_formulas(new_wb, tracked_year, allowed_sheets=None)
     )
+
+    if not is_fresh_copy:
+        _rob_restore_existing_budget_formats(service, hotel_id, tracked_year, new_wb, warnings)
 
     _emit_rob_setup_progress(progress_callback, 0.94, "Saving and uploading next-year ROB...")
     strip_tables(new_wb)
