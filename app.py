@@ -5794,7 +5794,7 @@ def _hilton_find_confirmed_workbook(service, hotel_name, report_month,
     for folder_id, folder_name in _hilton_root_walk(
         service, root_id, report_month=report_month
     ):
-        for f in _drive_excel_children_cached(service, folder_id):
+        for f in _drive_excel_children_cached(service, folder_id, include_google_sheets=True):
             name = str(f.get("name", ""))
             if _hilton_target_file_match(name, report_month, next_year):
                 found.append((f, folder_id, folder_name))
@@ -5827,11 +5827,19 @@ def _hilton_find_normal_historical_anywhere(service, hotel_name, report_month):
     """
     month_token = report_month.strftime('%b%Y').upper()
     hotel_token = re.sub(r'[^A-Z0-9]', '', str(hotel_name or '').upper())
+    hotel_tokens = {hotel_token}
+    for label, aliases in PORTFOLIO_HOTELS.get('Hilton', {}).items():
+        tokens = {re.sub(r'[^A-Z0-9]', '', str(value).upper()) for value in [label, *aliases]}
+        if hotel_token in tokens:
+            hotel_tokens.update(tokens)
     try:
         q = ("trashed = false and "
              "(mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' "
-             "or mimeType = 'application/vnd.ms-excel.sheet.macroEnabled.12') "
-             f"and name contains '{month_token}'")
+             "or mimeType = 'application/vnd.ms-excel.sheet.macroEnabled.12' "
+             "or mimeType = 'application/vnd.google-apps.spreadsheet') "
+             f"and (name contains '{report_month:%b}' "
+             f"or name contains '{report_month.strftime('%b').upper()}' "
+             f"or name contains '{report_month.strftime('%b').lower()}')")
         rows = []
         token = None
         for _ in range(10):
@@ -5852,7 +5860,7 @@ def _hilton_find_normal_historical_anywhere(service, hotel_name, report_month):
         name = str(row.get('name') or '')
         compact = re.sub(r'[^A-Z0-9]', '', name.upper())
         if (not _hilton_target_file_match(name, report_month, False)
-                or hotel_token not in compact):
+                or not any(token and token in compact for token in hotel_tokens)):
             continue
         candidates.append(row)
     if not candidates:
@@ -9492,6 +9500,55 @@ def _hilton_normal_year_month_setup_from_close(
         f'Week 1 pickup formula: {_pickup_formula}.',
     ]
 
+def _rob_restore_cached_history_dates(historical, cached):
+    """Use Excel's saved date results when the formula view has no literal date."""
+    if cached is None:
+        return
+    for name in ROB_SHEETS:
+        if name not in historical.sheetnames or name not in cached.sheetnames:
+            continue
+        for col in range(2, 6):
+            source = historical[name].cell(4, col)
+            if _rob_valid_date(source.value) is None:
+                value = _rob_valid_date(cached[name].cell(4, col).value)
+                if value is not None:
+                    _rob_set_value(historical[name], 4, col, value)
+
+
+def _rob_known_unavailable_history(hotel_name, snapshot_year):
+    """User-confirmed acquisition gap; never silently waive other history."""
+    compact = re.sub(r'[^A-Z0-9]', '', str(hotel_name or '').upper())
+    return compact in {'SALTLAKECITY', 'SLCWS'} and snapshot_year == 2025
+
+
+def _rob_clear_new_property_history(workbook):
+    """Keep missing comparisons blank, including derived historical totals."""
+    _rob_finalize_month_date_chains(workbook)
+    for name in ROB_SHEETS:
+        if name not in workbook.sheetnames:
+            continue
+        ws = workbook[name]
+        blocks = rob_month_blocks(ws)
+        if not blocks:
+            continue
+        last_metric = max(row for labels in blocks.values() for row in labels.values())
+        # Retain the year headers and live-year cells. Clear the monthly
+        # comparisons and the template's historical summary immediately below.
+        for row in range(4, min(last_metric + 40, ws.max_row) + 1):
+            for col in (2, 3, 4):
+                _rob_set_value(ws, row, col, None)
+        for labels in blocks.values():
+            for label in (*_ROB_SECONDARY_METRIC_LABELS, 'group rm adr'):
+                row = labels.get(label)
+                if row:
+                    _rob_set_value(ws, row, 8, None)
+
+
+def _rob_month_setup_outcome(name, file_id):
+    """A finished attempt is successful only when it returned a destination."""
+    return 'complete' if name and file_id else 'not saved'
+
+
 def _hilton_normal_revenue_room_nights_from_prior_year(
     destination, historical, target_month,
 ):
@@ -9518,6 +9575,7 @@ def _hilton_normal_revenue_room_nights_from_prior_year(
         )
     reportable_weeks = 0
     written = 0
+    date_notes = []
     for week_name in ROB_SHEETS:
         if week_name not in destination.sheetnames or week_name not in historical.sheetnames:
             continue
@@ -9543,21 +9601,25 @@ def _hilton_normal_revenue_room_nights_from_prior_year(
         for _src_date_col, _dst_date_col in ((3, 2), (4, 3), (5, 4)):
             _historical_date = _rob_valid_date(src.cell(4, _src_date_col).value)
             if _historical_date is None:
-                raise ValueError(
-                    f'normal historical ROB missing date {week_name} '
-                    f'{get_column_letter(_src_date_col)}4'
-                )
-            if _historical_date.year != expected_source_year - (5 - _src_date_col):
-                raise ValueError(
-                    f'normal historical ROB unexpected date-year '
-                    f'{week_name} {get_column_letter(_src_date_col)}4: '
-                    f'{_historical_date}'
-                )
+                if _src_date_col == 5:
+                    # E4 dates the source snapshot itself and is required.
+                    raise ValueError(f'normal historical ROB missing source reporting date {week_name} E4')
+                # Missing older headings do not invalidate correctly labelled
+                # revenue/room totals. Clear stale template dates, then warn.
+                date_notes.append(
+                    f'{week_name} {get_column_letter(_dst_date_col)}4 left blank: '
+                    f'historical {get_column_letter(_src_date_col)}4 has no saved date')
+            # E3/year headers select the revenue year. A reporting date can
+            # cross into January, so its year need not equal the column year.
             _rob_set_value(dst, 4, _dst_date_col, _historical_date,
                            number_format='mm/dd/yyyy')
         dst_blocks = rob_month_blocks(dst)
         src_blocks = rob_month_blocks(src)
         for month_index in range(9, 12):
+            if week_name != 'wk one' and month_index < target_month.month - 1:
+                # Completed months retain setup's WK1 links. Later historical
+                # tabs may omit old years even though WK1 has final actuals.
+                continue
             # January-September are already correct in the completed
             # October 2026 ROB; preserve the exact values/cents.
             for label in ('revenue', 'room nights'):
@@ -9581,14 +9643,19 @@ def _hilton_normal_revenue_room_nights_from_prior_year(
                         )
                     value = src.cell(sr,src_col).value
                     if value is None:
-                        # A matched active week must never silently retain
-                        # stale template data when its historical source is
-                        # missing.  Non-reporting weeks are skipped above.
-                        raise ValueError(
-                            f'prior-year normal ROB missing {week_name} '
-                            f'{label} {month_index+1:02d} '
-                            f'{get_column_letter(src_col)}{sr}'
-                        )
+                        _rob_set_value(dst, dr, dst_col, None)
+                        if src_col == 5:
+                            # The dated source must have its own tracked-year
+                            # totals. Missing older comparison years are gaps,
+                            # not grounds to discard the available snapshot.
+                            raise ValueError(
+                                f'prior-year normal ROB missing {week_name} '
+                                f'{label} {month_index+1:02d} '
+                                f'{get_column_letter(src_col)}{sr}')
+                        date_notes.append(
+                            f'{week_name} {get_column_letter(dst_col)}{dr} left blank: '
+                            f'historical {get_column_letter(src_col)}{sr} {label} unavailable')
+                        continue
                     # Arithmetic source formulas (such as a group-adjusted
                     # November 2025 OTB total) are intentionally preserved.
                     # Revenue/Room Nights cells use no relative coordinates
@@ -9613,7 +9680,7 @@ def _hilton_normal_revenue_room_nights_from_prior_year(
             row = rob_month_blocks(wk1).get(month_index,{}).get(metric)
             if row is None or wk1.cell(row,5).value is not None:
                 raise ValueError(f'new-month E clearing failed for {metric} {month_index+1}')
-    return f'Hilton normal ROB Revenue/Room Nights corrected: {written} historical B:D cells from normal {expected_source_year} ROB in {reportable_weeks} comparable weeks; opening current-year E cleared; later closed-month links preserved.'
+    return f'Hilton normal ROB Revenue/Room Nights corrected: {written} historical B:D cells from normal {expected_source_year} ROB in {reportable_weeks} comparable weeks; opening current-year E cleared; later closed-month links preserved.' + (' Source gaps: ' + '; '.join(date_notes) + '.' if date_notes else '')
 
 
 def _rob_finalize_month_date_chains(workbook, allowed_sheets=None):
@@ -9702,6 +9769,10 @@ def _hilton_normal_group_history_from_prior_year(destination, historical, target
                     if int(float(historical_first.cell(3, sc).value)) != int(float(first.cell(3, dc).value)):
                         raise ValueError(f'{name}: historical group year mismatch')
                     value = selected.cell(sr, sc).value
+                    if label == 'adr':
+                        totals = [selected_labels.get(metric) for metric in ('revenue', 'room nights')]
+                        if any(row is None or selected.cell(row, sc).value is None for row in totals):
+                            value = None
                     value = _rob_formula_for_destination(value, selected, sr, sc, dst, dr, dc)
                     _rob_set_value(dst, dr, dc, value)
             if name == 'wk one':
@@ -10367,6 +10438,9 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
                 _normal_ly_wb = openpyxl.load_workbook(
                     io.BytesIO(normal_historical_upload), data_only=False,
                 )
+                _normal_ly_cached = openpyxl.load_workbook(
+                    io.BytesIO(normal_historical_upload), data_only=True,
+                )
                 _normal_source_label = (
                     f'User-uploaded normal {_normal_ly_month:%b%Y} reference '
                     f'for {hotel_name} (not required to be in Drive)'
@@ -10379,49 +10453,62 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
                 _normal_ly_wb = _get_openpyxl_workbook_cached(
                     service, _normal_ly_result[0], data_only=False,
                 )
+                _normal_ly_cached = _get_openpyxl_workbook_cached(
+                    service, _normal_ly_result[0], data_only=True,
+                )
                 _normal_source_label = _normal_ly_result[1]
             except Exception as _err:
                 return (None, f'Hilton Revenue/Room Nights not uploaded: '
                         f'normal-year reference could not be loaded: {_err}', None, None)
+        elif _rob_known_unavailable_history(hotel_name, _normal_ly_month.year):
+            _normal_ly_wb = None
+            _normal_ly_cached = None
         else:
             return (None, 'Hilton Revenue/Room Nights not uploaded: '
-                    f'normal {_normal_ly_month:%b%Y} ROB was not visible to '
-                    'the app service account. Upload that normal-year ROB in '
-                    'the optional reference field on the Hilton monthly setup '
-                    '(not the year-prefixed next-year ROB). No upload performed.',
-                    None, None)
-        try:
-            _normal_notes = _hilton_normal_revenue_room_nights_from_prior_year(
-                new_wb, _normal_ly_wb, target_month,
-            )
-        except Exception as _err:
-            return (None, f'Hilton Revenue/Room Nights not uploaded: '
-                    f'{_err}. No upload performed.', None, None)
-        # The Revenue/Room Nights setup above does not own GNPU. Carry the
-        # matched normal prior-year week's G into this year's STLY H.
-        # Only dated, comparable November weeks are populated; December tabs
-        # stay unreported. Earlier finalized months are not altered.
-        _gnpu_count = 0
-        for _sheet in ROB_SHEETS:
-            if _sheet not in new_wb.sheetnames or _sheet not in _normal_ly_wb.sheetnames:
-                continue
-            _historical_ws = _normal_ly_wb[_sheet]
-            _date = _rob_valid_date(_historical_ws['E4'].value)
-            if (_date is None or (_date.year, _date.month) !=
-                    (target_month.year - 1, target_month.month)):
-                continue
-            _gnpu_count += _rob_copy_matched_week_stly_gnpu(
-                _historical_ws, new_wb[_sheet],
-                start_month_idx=target_month.month - 1,
-            )
-        try:
-            warnings.append(_hilton_normal_group_history_from_prior_year(
-                new_wb, _normal_ly_wb, target_month))
-        except (ValueError, KeyError) as _err:
-            return (None, f'Hilton historical groups not uploaded: {_err}', None, None)
-        warnings.append(f'Hilton normal-year STLY GNPU G to H: {_gnpu_count} populated cells.')
-        warnings.append(f'Normal prior-year source: {_normal_source_label}')
-        warnings.append(_normal_notes)
+                        f'normal {_normal_ly_month:%b%Y} ROB was not visible to '
+                        'the app service account. Upload that normal-year ROB in '
+                        'the optional reference field on the Hilton monthly setup '
+                        '(not the year-prefixed next-year ROB). No upload performed.',
+                        None, None)
+        if _normal_ly_wb is None:
+            _rob_clear_new_property_history(new_wb)
+            warnings.append('Historical comparisons unavailable: Salt Lake City has no '
+                            '2025 references. B:D history and STLY GNPU are blank; '
+                            'current-year setup continues.')
+        else:
+            _rob_restore_cached_history_dates(_normal_ly_wb, _normal_ly_cached)
+            try:
+                _normal_notes = _hilton_normal_revenue_room_nights_from_prior_year(
+                    new_wb, _normal_ly_wb, target_month,
+                )
+            except Exception as _err:
+                return (None, f'Hilton Revenue/Room Nights not uploaded: '
+                        f'{_err}. No upload performed.', None, None)
+            # The Revenue/Room Nights setup above does not own GNPU. Carry the
+            # matched normal prior-year week's G into this year's STLY H.
+            # Only dated, comparable November weeks are populated; December tabs
+            # stay unreported. Earlier finalized months are not altered.
+            _gnpu_count = 0
+            for _sheet in ROB_SHEETS:
+                if _sheet not in new_wb.sheetnames or _sheet not in _normal_ly_wb.sheetnames:
+                    continue
+                _historical_ws = _normal_ly_wb[_sheet]
+                _date = _rob_valid_date(_historical_ws['E4'].value)
+                if (_date is None or (_date.year, _date.month) !=
+                        (target_month.year - 1, target_month.month)):
+                    continue
+                _gnpu_count += _rob_copy_matched_week_stly_gnpu(
+                    _historical_ws, new_wb[_sheet],
+                    start_month_idx=target_month.month - 1,
+                )
+            try:
+                warnings.append(_hilton_normal_group_history_from_prior_year(
+                    new_wb, _normal_ly_wb, target_month))
+            except (ValueError, KeyError) as _err:
+                return (None, f'Hilton historical groups not uploaded: {_err}', None, None)
+            warnings.append(f'Hilton normal-year STLY GNPU G to H: {_gnpu_count} populated cells.')
+            warnings.append(f'Normal prior-year source: {_normal_source_label}')
+            warnings.append(_normal_notes)
         warnings.append(
             f"Verified {_src.title} {prev_month_dt:%B}-month-end source: "
             f"Revenue {_close_revenue:,.2f}, Room Nights {_close_rooms:,.0f}; "
@@ -10439,55 +10526,56 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
         new_wb.save(_out)
         # Re-open the actual bytes to catch serialization/structural errors.
         _verify = openpyxl.load_workbook(io.BytesIO(_out.getvalue()), data_only=False)
-        # Verify the historical comparison DATES in the saved workbook for
-        # each corresponding November reporting week.  They must come from
-        # the same prior-year normal ROB as its Revenue and Room Nights.
-        for _sheet in ROB_SHEETS:
-            if _sheet not in _normal_ly_wb.sheetnames or _sheet not in _verify.sheetnames:
-                continue
-            _source_sheet = _normal_ly_wb[_sheet]
-            _dest_sheet = _verify[_sheet]
-            _source_asof = _rob_valid_date(_source_sheet['E4'].value)
-            if _source_asof is None or (_source_asof.year, _source_asof.month) != (
-                target_month.year - 1, target_month.month
-            ):
-                for _dest_col in (2, 3, 4):
-                    if _dest_sheet.cell(4, _dest_col).value is not None:
-                        return (None, f'Hilton unreported {_sheet} historical date not blank. No upload.', None, None)
-                continue
-            for _source_col, _dest_col in ((3, 2), (4, 3), (5, 4)):
-                _expected_date = _rob_valid_date(_source_sheet.cell(4, _source_col).value)
-                _actual_date = _rob_valid_date(_dest_sheet.cell(4, _dest_col).value)
-                if _actual_date != _expected_date:
-                    return (None, f'Hilton historical reporting date mismatch '
-                            f'{_sheet} {get_column_letter(_dest_col)}4: '
-                            f'{_actual_date} expected {_expected_date}. No upload.', None, None)
-        # Read back all Week 1 Revenue/Room Nights historical rows and the
-        # intentional current-year October-November-December blanks.
-        _reference_wk1 = _normal_ly_wb['wk one']
-        for _month_index in range(9, 12):
-            _ref_blocks = rob_month_blocks(_reference_wk1).get(_month_index, {})
-            _written_blocks = rob_month_blocks(_verify['wk one']).get(_month_index, {})
-            for _label in ('revenue','room nights'):
-                _sr = _ref_blocks.get(_label)
-                _dr = _written_blocks.get(_label)
-                if _sr is None or _dr is None:
-                    return (None, 'Hilton ROB serialization missing metric rows. No upload.', None, None)
-                for _sc, _dc in ((3,2),(4,3),(5,4)):
-                    _src_value = _reference_wk1.cell(_sr,_sc).value
-                    _dest_value = _verify['wk one'].cell(_dr,_dc).value
-                    _expected = (
-                        _rob_formula_for_destination(
-                            _src_value, _reference_wk1, _sr, _sc,
-                            _verify['wk one'], _dr, _dc,
-                        ) if is_formula(_src_value) else _src_value
-                    )
-                    if _expected != _dest_value:
-                        return (None, f'Hilton Revenue/Room Nights readback mismatch '
-                                f'{_label} {_month_index+1} col {_dc}. No upload.', None, None)
-                if _month_index >= target_month.month-2 and _verify['wk one'].cell(_dr,5).value is not None:
-                    return (None, f'Hilton future-month E readback not blank: '
-                            f'{_label} {_month_index+1}. No upload.', None, None)
+        if _normal_ly_wb is not None:
+            # Verify the historical comparison DATES in the saved workbook for
+            # each corresponding November reporting week.  They must come from
+            # the same prior-year normal ROB as its Revenue and Room Nights.
+            for _sheet in ROB_SHEETS:
+                if _sheet not in _normal_ly_wb.sheetnames or _sheet not in _verify.sheetnames:
+                    continue
+                _source_sheet = _normal_ly_wb[_sheet]
+                _dest_sheet = _verify[_sheet]
+                _source_asof = _rob_valid_date(_source_sheet['E4'].value)
+                if _source_asof is None or (_source_asof.year, _source_asof.month) != (
+                    target_month.year - 1, target_month.month
+                ):
+                    for _dest_col in (2, 3, 4):
+                        if _dest_sheet.cell(4, _dest_col).value is not None:
+                            return (None, f'Hilton unreported {_sheet} historical date not blank. No upload.', None, None)
+                    continue
+                for _source_col, _dest_col in ((3, 2), (4, 3), (5, 4)):
+                    _expected_date = _rob_valid_date(_source_sheet.cell(4, _source_col).value)
+                    _actual_date = _rob_valid_date(_dest_sheet.cell(4, _dest_col).value)
+                    if _actual_date != _expected_date:
+                        return (None, f'Hilton historical reporting date mismatch '
+                                f'{_sheet} {get_column_letter(_dest_col)}4: '
+                                f'{_actual_date} expected {_expected_date}. No upload.', None, None)
+            # Read back all Week 1 Revenue/Room Nights historical rows and the
+            # intentional current-year October-November-December blanks.
+            _reference_wk1 = _normal_ly_wb['wk one']
+            for _month_index in range(9, 12):
+                _ref_blocks = rob_month_blocks(_reference_wk1).get(_month_index, {})
+                _written_blocks = rob_month_blocks(_verify['wk one']).get(_month_index, {})
+                for _label in ('revenue','room nights'):
+                    _sr = _ref_blocks.get(_label)
+                    _dr = _written_blocks.get(_label)
+                    if _sr is None or _dr is None:
+                        return (None, 'Hilton ROB serialization missing metric rows. No upload.', None, None)
+                    for _sc, _dc in ((3,2),(4,3),(5,4)):
+                        _src_value = _reference_wk1.cell(_sr,_sc).value
+                        _dest_value = _verify['wk one'].cell(_dr,_dc).value
+                        _expected = (
+                            _rob_formula_for_destination(
+                                _src_value, _reference_wk1, _sr, _sc,
+                                _verify['wk one'], _dr, _dc,
+                            ) if is_formula(_src_value) else _src_value
+                        )
+                        if _expected != _dest_value:
+                            return (None, f'Hilton Revenue/Room Nights readback mismatch '
+                                    f'{_label} {_month_index+1} col {_dc}. No upload.', None, None)
+                    if _month_index >= target_month.month-2 and _verify['wk one'].cell(_dr,5).value is not None:
+                        return (None, f'Hilton future-month E readback not blank: '
+                                f'{_label} {_month_index+1}. No upload.', None, None)
         drive_upload(service, new_file_id, _out.getvalue(), new_file_name)
         _emit_rob_setup_progress(progress_callback, 1.0, "Hilton ROB setup complete.")
         return new_file_name, "; ".join(warnings), new_file_id, new_wb_bytes
@@ -11828,7 +11916,7 @@ def setup_next_year_rob_month(
             f"{hist_err}. Continuing with blank past-year history."
         )
 
-    if hist_wb is None:
+    if hist_wb is None and not _rob_known_unavailable_history(hotel_name, report_month.year - 1):
         return (None, f'Next-year ROB not uploaded: a corresponding historical '
                 f'ROB with E3={historical_year} is required. {hist_err or "Unable to load source."}',
                 None, None)
@@ -11961,6 +12049,11 @@ def setup_next_year_rob_month(
 
     if not is_fresh_copy:
         _rob_restore_existing_budget_formats(service, hotel_id, tracked_year, new_wb, warnings)
+
+    if hist_wb is None and _rob_known_unavailable_history(hotel_name, report_month.year - 1):
+        _rob_clear_new_property_history(new_wb)
+        warnings.append('Historical comparisons unavailable for this new property; '
+                        'B:D and STLY GNPU are blank.')
 
     _emit_rob_setup_progress(progress_callback, 0.94, "Saving and uploading next-year ROB...")
     strip_tables(new_wb)
@@ -13459,13 +13552,11 @@ def render_portfolio_next_year_rob_month_setup(
                         tracked_year=tracked_year,
                         progress_callback=_progress_cb,
                     )
-                    progress.progress(
-                        100,
-                        text=f"{hotel_name}: complete",
-                    )
+                    outcome = _rob_month_setup_outcome(name, file_id)
+                    progress.progress(100, text=f"{hotel_name}: {outcome}")
 
-                    if err and not name:
-                        st.error(f"{hotel_name}: {err}")
+                    if outcome != 'complete':
+                        st.error(f"{hotel_name}: {err or 'ROB setup did not return a saved workbook.'}")
                         continue
                     if err:
                         st.warning(f"{hotel_name}: {err}")
@@ -22073,8 +22164,9 @@ def render_portfolio_rob_month_setup(selected_hotels, key_prefix):
                 st.caption(
                     'Usually found automatically in Drive. If a normal prior-year '
                     'ROB is missing from the app-visible folders, upload it here. '
-                    'For November 2026 use NOV2025 ROB (E3=2025), NOT '
-                    '2026 NOV2025 ROB (E3=2026). One file per property.'
+                    f'For {target_month:%B %Y} use {target_month:%b}{target_month.year-1} ROB '
+                    f'(E3={target_month.year-1}), not the {target_month.year}-track ROB '
+                    'prepared in the prior year. One file per property.'
                 )
                 for hist_hotel, hist_id in selected_hotels:
                     normal_historical_uploads[hist_id] = st.file_uploader(
@@ -22154,8 +22246,8 @@ def render_portfolio_rob_month_setup(selected_hotels, key_prefix):
 
             if successes:
                 st.info(
-                    "The same week-date carryover and Pickup WoW formula setup "
-                    "used for Stay In Touch was applied."
+                    f"{successes} ROB setup(s) completed successfully. "
+                    "Only properties marked ready were saved; any errors above need attention."
                 )
 
         undo_key = f"{key_prefix}_setup_rob_undo"
