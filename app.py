@@ -2846,6 +2846,35 @@ def _extract_otb_trans_by_date(wb, sheet_name, from_date):
     return out
 
 
+def _strategy_ty_date_column(ws, wb):
+    """Use the Strategy's year-labelled TY calendar before date-run heuristics.
+
+    A historical LY column may contain current-year-looking dates or a longer
+    unbroken run than the real TY column. Later weeks also link year headings
+    to WKONE. Resolve those headings and select the latest labelled year with
+    actual date evidence, rather than choosing the longest date sequence.
+    """
+    candidates = []
+    for col in range(1, min(ws.max_column, 10) + 1):
+        header = _strategy_resolve_header_value(ws, 4, col)
+        try:
+            year = int(float(header))
+        except (TypeError, ValueError):
+            continue
+        if not 2000 <= year <= 2100:
+            continue
+        for row in range(5, min(ws.max_row, 9) + 1):
+            value = ws.cell(row, col).value
+            date = (_resolve_formula_date(wb, ws.title, value)
+                    if is_formula(value) else _rob_valid_date(value))
+            if date is not None:
+                candidates.append((year, col))
+                break
+    if len({year for year, _ in candidates}) >= 2:
+        return max(candidates)[1]
+    return detect_date_column(ws, wb=wb)
+
+
 def _build_strategy_real_date_row_map(wb, sheet_name, expected_year=None):
     """Return the Strategy sheet's real TY calendar for this exact week tab.
 
@@ -2864,7 +2893,7 @@ def _build_strategy_real_date_row_map(wb, sheet_name, expected_year=None):
         return {}
 
     ws = wb[sheet_name]
-    date_col = detect_date_column(ws, wb=wb)
+    date_col = _strategy_ty_date_column(ws, wb)
     mapping = {}
     anchor_date = None
     anchor_row = None
@@ -22222,26 +22251,29 @@ def render_portfolio_rob_month_setup(selected_hotels, key_prefix):
         return
 
     with st.container(border=True):
-        today = datetime.date.today()
-        cur_month = today.replace(day=1)
-        prev_month = (cur_month - datetime.timedelta(days=1)).replace(day=1)
-        next_month = (cur_month + datetime.timedelta(days=32)).replace(day=1)
+        if key_prefix == 'bw':
+            target_month = _best_western_rob_month_picker(selected_hotels[0][1], 'current-year')
+        else:
+            today = datetime.date.today()
+            cur_month = today.replace(day=1)
+            prev_month = (cur_month - datetime.timedelta(days=1)).replace(day=1)
+            next_month = (cur_month + datetime.timedelta(days=32)).replace(day=1)
 
-        options = {
-            prev_month.strftime("%B %Y"): prev_month,
-            cur_month.strftime("%B %Y"): cur_month,
-            next_month.strftime("%B %Y"): next_month,
-        }
-        labels = list(options.keys())
-        default_dt = next_month if today.day >= 22 else cur_month
+            options = {
+                prev_month.strftime("%B %Y"): prev_month,
+                cur_month.strftime("%B %Y"): cur_month,
+                next_month.strftime("%B %Y"): next_month,
+            }
+            labels = list(options.keys())
+            default_dt = next_month if today.day >= 22 else cur_month
 
-        sel = st.selectbox(
-            "Month to set up",
-            labels,
-            index=labels.index(default_dt.strftime("%B %Y")),
-            key=f"{key_prefix}_setup_month",
-        )
-        target_month = options[sel]
+            sel = st.selectbox(
+                "Month to set up",
+                labels,
+                index=labels.index(default_dt.strftime("%B %Y")),
+                key=f"{key_prefix}_setup_month",
+            )
+            target_month = options[sel]
 
         names = ", ".join(n for n, _ in selected_hotels)
         st.caption(f"ROB setup will run for: **{names}**")
@@ -22305,13 +22337,11 @@ def render_portfolio_rob_month_setup(selected_hotels, key_prefix):
                             else None
                         ),
                     )
-                    progress.progress(
-                        100,
-                        text=f"{hotel_name}: complete",
-                    )
+                    outcome = _rob_month_setup_outcome(name, file_id)
+                    progress.progress(100, text=f"{hotel_name}: {outcome}")
 
-                    if err and not name:
-                        st.error(f"{hotel_name}: {err}")
+                    if outcome != 'complete':
+                        st.error(f"{hotel_name}: {err or 'ROB setup did not return a saved workbook.'}")
                         continue
 
                     if err:
@@ -24586,27 +24616,34 @@ BEST_WESTERN_MONTHLY_HOTELS = {
 }
 
 
-def render_best_western_next_year_rob_setup(hotel_name, hotel_id):
-    """Set up Best Western's dedicated next-year ROB in the prior month folder.
+def _best_western_rob_month_picker(hotel_id, workbook_kind, today=None):
+    """Explicit report month, defaulting to this month on each calendar rollover."""
+    today = today or datetime.date.today()
+    current_month = today.replace(day=1)
+    options = [_month_offset(current_month, offset) for offset in range(-12, 13)]
+    return st.selectbox(
+        f'Reporting month — {workbook_kind} ROB',
+        options,
+        index=12,
+        format_func=lambda value: value.strftime('%B %Y'),
+        key=f'bw_rob_month_{workbook_kind}_{hotel_id}_{current_month:%Y%m}',
+        help='Choose the Revenue Reports month folder to build. Defaults to the current calendar month.',
+    )
 
-    BW follows the same ROB workbook format as the generic portfolio engine, but
-    its annual next-year workbook is expected in the previous month's Revenue
-    Reports folder (e.g. in NOV2026, prepare the 2027 ROB in OCT2026).
-    """
+
+def render_best_western_next_year_rob_setup(hotel_name, hotel_id):
+    """Prepare the next-year ROB in the explicitly selected report-month folder."""
     if not next_year_rob_enabled():
         return
 
-    today = datetime.date.today()
-    current_month = today.replace(day=1)
-    report_month = (current_month - datetime.timedelta(days=1)).replace(day=1)
-    tracked_year = report_month.year + 1
-
     with st.container(border=True):
+        report_month = _best_western_rob_month_picker(hotel_id, 'next-year')
+        tracked_year = report_month.year + 1
         st.markdown(f"**{tracked_year} ROB — dedicated next-year workbook**")
         st.caption(
             f"Best Western uses the shared ROB format. This prepares the "
             f"{tracked_year} ROB in the **{report_month:%B %Y} Revenue Reports** "
-            f"folder and uses the prior dedicated next-year ROB for cadence."
+            f"folder. Historical inputs are selected for that reporting month."
         )
 
         if st.button(
@@ -24633,9 +24670,10 @@ def render_best_western_next_year_rob_setup(hotel_name, hotel_id):
                     tracked_year=tracked_year,
                     progress_callback=_progress_cb,
                 )
-                progress.progress(100, text=f"{hotel_name}: complete")
-                if err and not name:
-                    st.error(f"{hotel_name}: {err}")
+                outcome = _rob_month_setup_outcome(name, fid)
+                progress.progress(100, text=f"{hotel_name}: {outcome}")
+                if outcome != 'complete':
+                    st.error(f"{hotel_name}: {err or 'ROB setup did not return a saved workbook.'}")
                     return
                 if err:
                     st.warning(f"{hotel_name}: {err}")
