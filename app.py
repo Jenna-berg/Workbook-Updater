@@ -7969,6 +7969,35 @@ def _rob_copy_matched_week_stly_gnpu(src_ws, dst_ws, start_month_idx=0):
     return count
 
 
+def _rob_copy_week_one_stly_perm_npu(src_ws, dst_ws):
+    """Copy mapped historical G into Week 1 H for permanent NPU inputs.
+
+    Match by month and row label because Week 1 and later Hilton tabs have
+    different permanent-room layouts. Keep the master-owned ADR formulas,
+    live G inputs and later week tabs intact. Blank history clears stale H;
+    a real zero is retained.
+    """
+    if src_ws is None or dst_ws is None or dst_ws.title != 'wk one':
+        return 0
+    source_blocks = rob_month_blocks(src_ws)
+    dest_blocks = rob_month_blocks(dst_ws)
+    count = 0
+    for month_idx, labels in dest_blocks.items():
+        for label in ('perm rms sold', 'perm rm rev'):
+            sr = source_blocks.get(month_idx, {}).get(label)
+            dr = labels.get(label)
+            if not sr or not dr:
+                continue
+            value = src_ws.cell(sr, 7).value
+            if value is None or value == '' or is_datelike(value):
+                value = None
+            else:
+                value = _rob_formula_for_destination(value, src_ws, sr, 7, dst_ws, dr, 8)
+            if _rob_set_value(dst_ws, dr, 8, value) and value is not None:
+                count += 1
+    return count
+
+
 def _rob_reinforce_next_year_stly_group_npu(new_wb, historical_week_map):
     """Explicitly carry prior-year Group on Hold into next-year ROB column H.
 
@@ -8458,6 +8487,7 @@ def _fill_rob_sheet(
     wk_one_sheet_name,
     tracked_year=None,
     carry_forward_ws=None,
+    clear_missing_history=False,
 ):
     """Build a ROB week by date-selected source + month/metric labels."""
     tracked_year = tracked_year or target_month.year
@@ -8556,7 +8586,7 @@ def _fill_rob_sheet(
                     month_idx,
                     {2: 2, 3: 3, 4: 4, 5: 5},
                     allow_formulas=True,
-                    clear_missing=(tracked_year == target_month.year),
+                    clear_missing=(tracked_year == target_month.year or clear_missing_history),
                 )
             else:
                 _rob_link_month_metrics_to_wk_one(
@@ -8584,7 +8614,7 @@ def _fill_rob_sheet(
                     month_idx,
                     ly_to_new,
                     allow_formulas=True,
-                    clear_missing=(tracked_year == target_month.year),
+                    clear_missing=(tracked_year == target_month.year or clear_missing_history),
                 )
                 _rob_copy_secondary_by_label(
                     ly_ws,
@@ -8627,7 +8657,7 @@ def _fill_rob_sheet(
             month_idx,
             ly_to_new,
             allow_formulas=True,
-            clear_missing=(tracked_year == target_month.year),
+            clear_missing=(tracked_year == target_month.year or clear_missing_history),
         )
         _rob_copy_secondary_by_label(
             ly_ws,
@@ -11233,12 +11263,51 @@ def resolve_next_year_rob_workbook(
     return (best["id"], best["name"]), None
 
 
+def _rob_recover_historical_track_headers(wb, expected_year, file_name, snapshot_month=None):
+    """Recover stale WK1 year labels only with two independent track signals.
+
+    A matching explicit tracked-year filename AND a populated dated week
+    with the complete expected year stack are required. Never infer a family
+    from snapshot dates alone, or relabel an ordinary prior-year ROB.
+    """
+    if wb is None or 'wk one' not in wb.sheetnames:
+        return None
+    def years(ws):
+        try:
+            return [int(float(ws.cell(3, col).value)) for col in range(2, 6)]
+        except (TypeError, ValueError):
+            return None
+    expected = list(range(expected_year - 3, expected_year + 1))
+    stale = list(range(expected_year - 4, expected_year))
+    if years(wb['wk one']) != stale or _rob_explicit_tracking_year(file_name) != expected_year:
+        return None
+    for name in ROB_SHEETS[1:]:
+        if name not in wb.sheetnames:
+            continue
+        ws = wb[name]
+        date = _rob_valid_date(ws['E4'].value)
+        if years(ws) != expected or date is None:
+            continue
+        if snapshot_month is not None and (date.year, date.month) != (snapshot_month.year, snapshot_month.month):
+            continue
+        blocks = rob_month_blocks(ws)
+        if not any(ws.cell(row, 5).value is not None for labels in blocks.values()
+                   for label, row in labels.items() if label in ('revenue', 'room nights')):
+            continue
+        for col, year in zip(range(2, 6), expected):
+            _rob_set_value(wb['wk one'], 3, col, year)
+        return (f'Historical WK1 year headings recovered as {expected[0]}–{expected[-1]} '
+                f'from explicit filename and {name} year headings/reporting date.')
+    return None
+
+
 def _historical_rob_has_required_year(
     service,
     file_id,
     historical_year,
     return_bytes=False,
     snapshot_month=None,
+    file_name=None,
 ):
     """Validate a historical ROB and optionally return its already-downloaded bytes."""
     try:
@@ -11246,12 +11315,13 @@ def _historical_rob_has_required_year(
         wb = openpyxl.load_workbook(
             io.BytesIO(raw),
             data_only=False,
-            read_only=True,
+            read_only=False,
         )
     except Exception:
         return (False, None) if return_bytes else False
 
     try:
+        _rob_recover_historical_track_headers(wb, historical_year, file_name, snapshot_month)
         valid = _rob_tracking_year(wb) == historical_year
         if valid and snapshot_month is not None:
             valid, _ = _snt_validate_historical_rob(wb, snapshot_month, tracked_year=historical_year)
@@ -11474,6 +11544,7 @@ def resolve_historical_rob_for_future_year(
                 historical_year,
                 return_bytes=True,
                 snapshot_month=comparable_month,
+                file_name=candidate["name"],
             )
             if valid:
                 return (
@@ -11883,6 +11954,7 @@ def setup_next_year_rob_month(
     )
 
     hist_wb = None
+    hist_wb_formulas = None
     if hist_result:
         try:
             hist_bytes = (
@@ -11894,6 +11966,13 @@ def setup_next_year_rob_month(
                 io.BytesIO(hist_bytes),
                 data_only=True,
             )
+            hist_wb_formulas = openpyxl.load_workbook(io.BytesIO(hist_bytes), data_only=False)
+            for source_book in (hist_wb, hist_wb_formulas):
+                recovery = _rob_recover_historical_track_headers(
+                    source_book, historical_year, hist_result[1],
+                    report_month.replace(year=report_month.year - 1))
+                if recovery and recovery not in warnings:
+                    warnings.append(recovery)
             hist_source_note = (
                 hist_result[2]
                 if len(hist_result) > 2
@@ -11971,15 +12050,19 @@ def setup_next_year_rob_month(
                 )
             continue
 
+        history_inputs = (hist_wb_formulas[hist_ws.title]
+                          if hist_wb_formulas is not None and hist_ws.title in hist_wb_formulas.sheetnames
+                          else hist_ws)
         _fill_rob_sheet(
             new_ws,
             prev_ws,
-            hist_ws,
+            history_inputs,
             report_month,
             sheet_name == wk_one_name,
             wk_one_name,
             tracked_year=tracked_year,
             carry_forward_ws=None,
+            clear_missing_history=True,
         )
 
         # If this historical week was rescued from a broken E4 date, also
@@ -12012,6 +12095,12 @@ def setup_next_year_rob_month(
             f"STLY Group on Hold: populated {stly_npu_copied} historical "
             f"Group NPU room/revenue cells from the mapped prior-year ROB."
         )
+
+    if 'wk one' in new_wb.sheetnames:
+        _perm_npu_count = _rob_copy_week_one_stly_perm_npu(
+            historical_week_map.get('wk one'), new_wb['wk one'])
+        if _perm_npu_count:
+            warnings.append(f'Week 1 permanent NPU: {_perm_npu_count} historical G-to-H inputs copied.')
 
     _emit_rob_setup_progress(progress_callback, 0.82, "Rebuilding year columns and formulas...")
 
@@ -13043,6 +13132,7 @@ def setup_hilton_next_year_rob_month(
             # STLY GNPU is NOT included in the B:D historical copy.
             # Independently copy source live G to destination comparison H.
             copied += _rob_copy_matched_week_stly_gnpu(src_ws, dst_ws)
+            copied += _rob_copy_week_one_stly_perm_npu(src_ws, dst_ws)
 
         dst_blocks = rob_month_blocks(dst_ws)
 
@@ -13552,7 +13642,7 @@ def render_portfolio_next_year_rob_month_setup(
                         tracked_year=tracked_year,
                         progress_callback=_progress_cb,
                     )
-                    outcome = _rob_month_setup_outcome(name, file_id)
+                    outcome = _rob_month_setup_outcome(name, fid)
                     progress.progress(100, text=f"{hotel_name}: {outcome}")
 
                     if outcome != 'complete':
@@ -15450,7 +15540,8 @@ ANCILLARY_PROPERTY_PROFILES = {
         {'label':'1007 Very Early Check-In','report':'Very Early Check In'},
         {'label':'1008 Very Late Checkout','report':'Very Late Check Out'}]},
     'inn at middletown': {'display':'Inn at Middletown','stlySource':'CANARY','journal':[
-        {'label':'6006 Early Check In / Late Checkout','report':'Early Check In / Late Checkout'}]},
+        {'label':'6006 Early Check In','report':'Early Check In'},
+        {'label':'6007 Late Checkout','report':'Late Checkout'}]},
     'crowne pointe inn and spa': {'display':'Crowne Pointe Inn & Spa','stlySource':'SNT','stlyJournal':True,'journal':[
         {'label':'1009 Early Arrival','report':'Early Check In'},
         {'label':'1008 Late Checkout Fee','report':'Late Checkout'}]},
@@ -15585,10 +15676,10 @@ ANCILLARY_YOY_ALIASES = {
         ('Ashworth Oceanfront Room One King Bed Balcony','Ashworth Ocean Front, 1 King Bed, Balcony')],
     'inn at middletown': [
         ('Pet Fee','Pet Accommodation'),
-        ('Early Check In / Late Checkout','Early Check-in'),
-        ('Early Check In / Late Checkout','Very Early Check-in'),
-        ('Early Check In / Late Checkout','Late Checkout'),
-        ('Early Check In / Late Checkout','Very Late Checkout'),
+        ('Early Check In','Early Check-in'),
+        ('Early Check In','Very Early Check-in'),
+        ('Late Checkout','Late Checkout'),
+        ('Late Checkout','Very Late Checkout'),
         ('House Red Wine','Bottle of Red Wine')],
     'hotel tybee': [
         ('Pet Fee','Pet Accommodation'),('Rollaway Bed','Extra twin bed $25.00 per day'),
@@ -26571,7 +26662,8 @@ def _render_arev_independent_tab():
                             max_value=1000000.0,
                             value=0.0,
                             step=1.0,
-                            key=f"ar_multi_journal_{ar_key}_{mkey}_{i}",
+                            key=(f"ar_multi_journal_{ar_key}_{mkey}_"
+                                 f"{journal['label'].split()[0] if ar_key == 'inn at middletown' else i}"),
                             help=f"Main report line: {journal['report']}",
                         )
                         ar_journal_values.append(value)
