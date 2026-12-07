@@ -9590,6 +9590,28 @@ def _rob_known_unavailable_history(hotel_name, snapshot_year):
     return compact in {'SALTLAKECITY', 'SLCWS'} and snapshot_year == 2025
 
 
+def _rob_no_prior_operating_history(hotel_name, report_month):
+    """Confirmed opening years; only waive snapshots before the hotel opened."""
+    compact = re.sub(r'[^A-Z0-9]', '', str(hotel_name or '').upper())
+    opening_year = 2026 if 'FOXBERRY' in compact else None
+    return opening_year is not None and report_month.year - 1 < opening_year
+
+
+def _rob_new_hotel_history_options(selected_hotels, report_month, key_prefix):
+    """Per-property opt-in for hotels with no operations in the comparable year."""
+    choices = {}
+    with st.expander('New hotels: no prior-year operating history'):
+        st.caption('Select only hotels that had not opened in the comparable prior year. '
+                   'Their historical comparisons will be blank; master budgets are retained.')
+        for hotel_name, hotel_id in selected_hotels:
+            choices[hotel_id] = st.checkbox(
+                f'{hotel_name} — no operating history for {report_month.year - 1}',
+                value=_rob_no_prior_operating_history(hotel_name, report_month),
+                key=f'{key_prefix}_no_operating_history_{hotel_id}_{report_month:%Y%m}',
+            )
+    return choices
+
+
 def _rob_clear_new_property_history(workbook):
     """Keep missing comparisons blank, including derived historical totals."""
     _rob_finalize_month_date_chains(workbook)
@@ -9607,7 +9629,8 @@ def _rob_clear_new_property_history(workbook):
             for col in (2, 3, 4):
                 _rob_set_value(ws, row, col, None)
         for labels in blocks.values():
-            for label in (*_ROB_SECONDARY_METRIC_LABELS, 'group rm adr'):
+            for label in (*_ROB_SECONDARY_METRIC_LABELS, 'group rm adr',
+                          'perm rms sold', 'perm rm rev', 'perm rm adr'):
                 row = labels.get(label)
                 if row:
                     _rob_set_value(ws, row, 8, None)
@@ -11808,6 +11831,7 @@ def setup_next_year_rob_month(
     report_month,
     tracked_year=None,
     progress_callback=None,
+    no_prior_operating_history=None,
 ):
     """Create/prepare the separate next-year ROB.
 
@@ -11824,6 +11848,10 @@ def setup_next_year_rob_month(
     """
     _emit_rob_setup_progress(progress_callback, 0.03, "Locating report-month folder...")
     tracked_year = tracked_year or (report_month.year + 1)
+    no_prior_operating_history = (
+        _rob_no_prior_operating_history(hotel_name, report_month)
+        if no_prior_operating_history is None else bool(no_prior_operating_history)
+    )
     year_kw = str(report_month.year)
     month_kw = report_month.strftime("%b%Y").upper()
 
@@ -12014,13 +12042,17 @@ def setup_next_year_rob_month(
     # forward yields 2024/2025/2026 in the new 2027 ROB.
     _emit_rob_setup_progress(progress_callback, 0.50, "Finding historical ROB source...")
     historical_year = tracked_year - 1
-    hist_result, hist_err = resolve_historical_rob_for_future_year(
-        service,
-        hotel_id,
-        hotel_name,
-        report_month,
-        historical_year,
-    )
+    if no_prior_operating_history:
+        hist_result = None
+        hist_err = 'No prior-year operations: historical comparisons intentionally blank.'
+    else:
+        hist_result, hist_err = resolve_historical_rob_for_future_year(
+            service,
+            hotel_id,
+            hotel_name,
+            report_month,
+            historical_year,
+        )
 
     hist_wb = None
     hist_wb_formulas = None
@@ -12064,7 +12096,7 @@ def setup_next_year_rob_month(
             f"{hist_err}. Continuing with blank past-year history."
         )
 
-    if hist_wb is None and not _rob_known_unavailable_history(hotel_name, report_month.year - 1):
+    if hist_wb is None and not (no_prior_operating_history or _rob_known_unavailable_history(hotel_name, report_month.year - 1)):
         return (None, f'Next-year ROB not uploaded: a corresponding historical '
                 f'ROB with E3={historical_year} is required. {hist_err or "Unable to load source."}',
                 None, None)
@@ -12211,7 +12243,7 @@ def setup_next_year_rob_month(
         except ValueError as exc:
             return None, f'ROB setup not uploaded: {exc}', None, None
 
-    if hist_wb is None and _rob_known_unavailable_history(hotel_name, report_month.year - 1):
+    if hist_wb is None and (no_prior_operating_history or _rob_known_unavailable_history(hotel_name, report_month.year - 1)):
         _rob_clear_new_property_history(new_wb)
         warnings.append('Historical comparisons unavailable for this new property; '
                         'B:D and STLY GNPU are blank.')
@@ -12936,6 +12968,7 @@ def setup_hilton_next_year_rob_month(
     report_month,
     tracked_year=None,
     progress_callback=None,
+    no_prior_operating_history=None,
 ):
     """Prepare Hilton next-year ROB from the exact comparable prior-year month.
 
@@ -12948,6 +12981,16 @@ def setup_hilton_next_year_rob_month(
     populate them through the normal Hilton preview/apply flow.
     """
     tracked_year = tracked_year or (report_month.year + 1)
+    no_prior_operating_history = (
+        _rob_no_prior_operating_history(hotel_name, report_month)
+        if no_prior_operating_history is None else bool(no_prior_operating_history)
+    )
+    if no_prior_operating_history:
+        return setup_next_year_rob_month(
+            service, hotel_id, hotel_name, report_month,
+            tracked_year=tracked_year, progress_callback=progress_callback,
+            no_prior_operating_history=True,
+        )
     historical_year = tracked_year - 1
 
     _emit_rob_setup_progress(
@@ -13509,6 +13552,8 @@ def render_hilton_next_year_rob_month_setup(
             f"**{tracked_year} ROB {report_month:%B %Y}**."
         )
 
+        no_history_options = _rob_new_hotel_history_options(selected_hotels, report_month, 'hil')
+
         if st.button(
             f"Set Up {tracked_year} Hilton ROB",
             key="hil_next_year_rob_setup_btn",
@@ -13571,6 +13616,7 @@ def render_hilton_next_year_rob_month_setup(
                             report_month,
                             tracked_year=tracked_year,
                             progress_callback=_progress_cb,
+                            no_prior_operating_history=no_history_options.get(hotel_id, False),
                         )
                     )
                 except Exception as e:
@@ -13694,6 +13740,8 @@ def render_portfolio_next_year_rob_month_setup(
             f"the {report_month:%B %Y} Revenue Reports folder."
         )
 
+        no_history_options = _rob_new_hotel_history_options(selected_hotels, report_month, key_prefix)
+
         if st.button(
             f"Set Up {tracked_year} ROB",
             key=f"{key_prefix}_next_year_rob_setup_btn",
@@ -13728,6 +13776,7 @@ def render_portfolio_next_year_rob_month_setup(
                         report_month,
                         tracked_year=tracked_year,
                         progress_callback=_progress_cb,
+                        no_prior_operating_history=no_history_options.get(hotel_id, False),
                     )
                     outcome = _rob_month_setup_outcome(name, fid)
                     progress.progress(100, text=f"{hotel_name}: {outcome}")
@@ -24704,6 +24753,8 @@ def render_best_western_next_year_rob_setup(hotel_name, hotel_id):
             f"folder. Historical inputs are selected for that reporting month."
         )
 
+        no_history_options = _rob_new_hotel_history_options([(hotel_name, hotel_id)], report_month, 'bw')
+
         if st.button(
             f"Set Up {tracked_year} ROB",
             key=f"bw_next_year_rob_setup_{hotel_id}",
@@ -24727,6 +24778,7 @@ def render_best_western_next_year_rob_setup(hotel_name, hotel_id):
                     report_month,
                     tracked_year=tracked_year,
                     progress_callback=_progress_cb,
+                    no_prior_operating_history=no_history_options.get(hotel_id, False),
                 )
                 outcome = _rob_month_setup_outcome(name, fid)
                 progress.progress(100, text=f"{hotel_name}: {outcome}")
