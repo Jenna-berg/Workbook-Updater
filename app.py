@@ -7023,12 +7023,39 @@ def _rob_load_verified_master(service, file_id, tracked_year):
     return master
 
 
-def find_rob_master(service, hotel_id: str, target_year=None):
+def _rob_pick_2027_fallback_master(service, candidates):
+    """Choose the most recent older-year master within this property's scope."""
+    eligible = []
+    for candidate in candidates:
+        try:
+            master = _get_openpyxl_workbook_cached(service, candidate['id'], data_only=False)
+            year = _rob_tracking_year(master)
+            if year is None:
+                year = _rob_tracking_year(_get_openpyxl_workbook_cached(
+                    service, candidate['id'], data_only=True))
+            if year is None or not 2000 <= year < 2027:
+                continue
+            explicit = re.search(r'(?<!\d)(20\d{2})(?!\d)', str(candidate.get('name', '')))
+            if explicit is not None and int(explicit.group(1)) != year:
+                continue
+            if 'wk one' not in master.sheetnames or not rob_month_blocks(master['wk one']):
+                continue
+            eligible.append((year, str(candidate.get('modifiedTime', '')), candidate))
+        except Exception:
+            continue
+    if not eligible:
+        return None
+    eligible.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return eligible[0][2]
+
+
+def find_rob_master(service, hotel_id: str, target_year=None, allow_2027_fallback=False):
     """Search the hotel's own Drive tree for the correct ROB master.
 
     If target_year is supplied, prefer a master explicitly associated with
-    that year by either its filename or its parent-folder name. A master that
-    is explicitly associated with a different year is never selected.
+    that year by either its filename or its parent-folder name. Current-year
+    builds remain strict. Explicitly opted-in 2027 next-year builds may use
+    the property's latest older master if no verified 2027 master exists.
     """
     scope_ids = _hotel_search_scope_ids(service, hotel_id)
     if not scope_ids:
@@ -7096,6 +7123,10 @@ def find_rob_master(service, hotel_id: str, target_year=None):
         eligible.append((score, str(f.get("modifiedTime", "")), f))
 
     if not eligible:
+        if allow_2027_fallback and target_year == 2027:
+            fallback = _rob_pick_2027_fallback_master(service, candidates)
+            if fallback:
+                return fallback['id'], fallback['name']
         if target_year is not None:
             return None, f"No ROB master for {target_year} was found in this hotel's Drive folders."
         return None, "No eligible ROB master file found in Drive."
@@ -7111,6 +7142,10 @@ def find_rob_master(service, hotel_id: str, target_year=None):
             return candidate['id'], candidate['name']
         except Exception as exc:
             rejected.append(f"{candidate['name']} ({exc})")
+    if allow_2027_fallback and target_year == 2027:
+        fallback = _rob_pick_2027_fallback_master(service, candidates)
+        if fallback:
+            return fallback['id'], fallback['name']
     return None, (f'No verified {target_year} ROB master was found. '
                   'A different-year master cannot supply this report or its budgets. '
                   + '; '.join(rejected))
@@ -9991,15 +10026,23 @@ def _rob_restore_master_budget(master_wb, destination):
                     dest_cell.pivotButton = source_cell.pivotButton
 
 
-def _rob_restore_existing_budget_from_master(service, hotel_id, tracked_year, workbook, warnings):
-    """Repair old carry-forward budgets using only the requested-year master."""
+def _rob_restore_existing_budget_from_master(service, hotel_id, tracked_year, workbook, warnings, allow_2027_fallback=False):
+    """Restore selected-master budgets, including an opted-in 2027 fallback."""
     try:
-        master_id, master_name = find_rob_master(service, hotel_id, tracked_year)
+        master_id, master_name = find_rob_master(service, hotel_id, tracked_year, allow_2027_fallback=allow_2027_fallback)
         if not master_id:
             raise ValueError(master_name)
-        master = _rob_load_verified_master(service, master_id, tracked_year)
+        master = _get_openpyxl_workbook_cached(service, master_id, data_only=False)
+        actual_year = _rob_tracking_year(master)
+        if actual_year is None:
+            actual_year = _rob_tracking_year(_get_openpyxl_workbook_cached(service, master_id, data_only=True))
+        fallback = allow_2027_fallback and tracked_year == 2027 and actual_year is not None and actual_year < 2027
+        if actual_year != tracked_year and not fallback:
+            raise ValueError(f'{master_name} does not track {tracked_year}')
         _rob_restore_master_budget(master, workbook)
-        warnings.append(f'Budget cells retained from the {tracked_year} master: {master_name}.')
+        warnings.append(f'Budget cells retained exactly from selected master: {master_name}.')
+        if fallback:
+            warnings.append(f'No 2027 master available; using the {actual_year} fallback template and its budget cells unchanged.')
     except Exception as exc:
         raise ValueError(f'Could not retain budgets from the {tracked_year} ROB master: {exc}') from exc
 
@@ -11820,6 +11863,7 @@ def setup_next_year_rob_month(
             service,
             hotel_id,
             tracked_year,
+            allow_2027_fallback=(tracked_year == 2027),
         )
         if not master_id:
             return None, master_name, None, None
@@ -11893,6 +11937,9 @@ def setup_next_year_rob_month(
         f"Tracking year: {tracked_year}",
         f"Report month folder: {month_name}",
     ]
+
+    if is_fresh_copy:
+        warnings.append(f'ROB master selected: {master_name}. Its budget cells are retained unchanged.')
 
     # Previous NORMAL current-year ROB controls the weekly cadence.
     # This is intentionally separate from the previous next-year ROB.
@@ -12160,7 +12207,7 @@ def setup_next_year_rob_month(
 
     if not is_fresh_copy:
         try:
-            _rob_restore_existing_budget_from_master(service, hotel_id, tracked_year, new_wb, warnings)
+            _rob_restore_existing_budget_from_master(service, hotel_id, tracked_year, new_wb, warnings, allow_2027_fallback=(tracked_year == 2027))
         except ValueError as exc:
             return None, f'ROB setup not uploaded: {exc}', None, None
 
@@ -13001,6 +13048,7 @@ def setup_hilton_next_year_rob_month(
             service,
             hotel_id,
             tracked_year,
+            allow_2027_fallback=(tracked_year == 2027),
         )
         if not master_id:
             return None, master_name, None, None
@@ -13314,6 +13362,8 @@ def setup_hilton_next_year_rob_month(
     )
 
     warnings = []
+    if is_fresh_copy:
+        warnings.append(f'ROB master selected: {master_name}. Its budget cells are retained unchanged.')
 
     # Populate only the hidden Week 1 Previous table from the last genuinely
     # used tab of the prior month's next-year ROB. Do NOT regenerate Hilton
@@ -13350,7 +13400,7 @@ def setup_hilton_next_year_rob_month(
 
     if not is_fresh_copy:
         try:
-            _rob_restore_existing_budget_from_master(service, hotel_id, tracked_year, new_wb, warnings)
+            _rob_restore_existing_budget_from_master(service, hotel_id, tracked_year, new_wb, warnings, allow_2027_fallback=(tracked_year == 2027))
         except ValueError as exc:
             return None, f'ROB setup not uploaded: {exc}', None, None
 
