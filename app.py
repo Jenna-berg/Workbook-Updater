@@ -27014,7 +27014,8 @@ def _render_arev_independent_tab():
 
 # ── Margaritaville weekly Oaky reporting ─────────────────────────────────────
 # Weekly blocks are cumulative month-to-date snapshots, matching Hotel 1620.
-# Canary is used for messaging only. Revenue-category exports do not contain
+# Current-year Canary is messaging only; STLY upsells can include both systems.
+# Revenue-category exports do not contain
 # transaction counts, so counts/average ticket stay blank unless Quantity is supplied.
 MARG_WEEKLY_MARKER = 'MARGARITAVILLE_WEEKLY_OAKY_V1'
 MARG_WEEKLY_MESSAGE_FIELDS = [
@@ -27111,6 +27112,82 @@ def margaritaville_parse_weekly_oaky(uploaded_file, report_month, cutoff, by_dea
             'grouping': 'deal' if by_deal and ti >= 0 else 'category',
             'coverage': coverage, 'statusTotals': totals}
 
+
+
+def margaritaville_parse_weekly_canary(uploaded_file, report_month, cutoff):
+    """Prior-year Canary upsells, using the standard Arrival Date/Item export."""
+    raw = _ar_file_rows(uploaded_file)
+    if not raw:
+        raise ValueError('The STLY Canary export is empty.')
+    h = _ar_header_map(raw[0])
+    di = _ar_col(h, ['Arrival Date'])
+    ni = _ar_col(h, ['Item'])
+    si = _ar_col(h, ['Status'])
+    ri = _ar_col(h, ['Revenue'])
+    if min(di, ni, si, ri) < 0:
+        raise ValueError('STLY Canary export needs Arrival Date, Item, Status and Revenue.')
+    items = collections.OrderedDict()
+    latest, matched = None, 0
+    for line, row in enumerate(raw[1:], 2):
+        if not any(str(x or '').strip() for x in row):
+            continue
+        def value(col):
+            return row[col] if col < len(row) else None
+        status = str(value(si) or '').strip().lower()
+        if status not in {'approved', 'expired', 'denied'}:
+            continue
+        dt = _ar_date(value(di))
+        if dt is None or pd.isna(dt):
+            raise ValueError(f'STLY Canary row {line}: Arrival Date is missing/invalid.')
+        dt = dt.date() if isinstance(dt, datetime.datetime) else dt
+        if (dt.year, dt.month) != (report_month.year, report_month.month) or dt > cutoff:
+            continue
+        name = str(value(ni) or '').strip()
+        revenue = _ar_num(value(ri))
+        if not name or revenue is None or not math.isfinite(revenue):
+            raise ValueError(f'STLY Canary row {line}: Item or Revenue is missing/invalid.')
+        item = items.setdefault(_ar_norm(name), {'name': name, 'count': None,
+            'revenue': 0., 'expired': 0., 'denied': 0.})
+        item['revenue' if status == 'approved' else status] += revenue
+        matched += 1
+        latest = max(latest, dt) if latest else dt
+    if not matched:
+        raise ValueError(f'No Canary rows fall in {report_month:%B %Y} through {cutoff:%b %d}. '
+                         'Check the STLY Canary export dates.')
+    return {'items': items, 'total': round(sum(x['revenue'] for x in items.values()), 2),
+            'matched': matched, 'hasCounts': False, 'latest': latest,
+            'coverage': {'expired': True, 'denied': True},
+            'statusTotals': {k: round(sum(x[k] for x in items.values()), 2)
+                             for k in ('expired', 'denied')}}
+
+
+def _marg_weekly_combine_stly(oaky, canary):
+    """Sum both prior-year systems; missing quantities/status scope stay unknown."""
+    sources = [source for source in (oaky, canary) if source is not None]
+    if not sources:
+        return None
+    items = collections.OrderedDict()
+    for source in sources:
+        for key, item in source['items'].items():
+            incoming = dict(item)
+            if key not in items:
+                items[key] = incoming
+                continue
+            target = items[key]
+            target['revenue'] += incoming['revenue']
+            for field in ('count', 'expired', 'denied'):
+                left, right = target.get(field), incoming.get(field)
+                target[field] = left + right if left is not None and right is not None else None
+    # Canary's standard revenue export has no quantities. Do not show a
+    # combined count/average based on only the Oaky portion.
+    if not all(source['hasCounts'] for source in sources):
+        for item in items.values():
+            item['count'] = None
+    coverage = {k: any(source['coverage'][k] for source in sources)
+                for k in ('expired', 'denied')}
+    return {'items': items, 'total': round(sum(source['total'] for source in sources), 2),
+            'hasCounts': all(source['hasCounts'] for source in sources),
+            'coverage': coverage}
 
 
 def _marg_weekly_read_state(workbook_bytes, report_month):
@@ -27299,7 +27376,8 @@ def _marg_weekly_slot_fingerprint(workbook_bytes, report_month, week_slot):
 def margaritaville_rebase_weekly_update(preview_base, live_bytes, report_month,
                                       week_slot, week_date, oaky_file,
                                       stly_oaky_file=None, messaging=None, month_end=False,
-                                      all_statuses=False, stly_all_statuses=False):
+                                      all_statuses=False, stly_all_statuses=False,
+                                      stly_canary_file=None):
     """Reapply the requested snapshot to the newest workbook if its slot is unchanged.
 
     Harmless re-exports and changes elsewhere do not block saving. Concurrent
@@ -27312,7 +27390,8 @@ def margaritaville_rebase_weekly_update(preview_base, live_bytes, report_month,
                          'Rebuild to review that week before replacing it. Other weeks were not changed.')
     return margaritaville_build_weekly_update(live_bytes, report_month, week_slot,
         week_date, oaky_file, stly_oaky_file, messaging=messaging, month_end=month_end,
-        all_statuses=all_statuses, stly_all_statuses=stly_all_statuses)
+        all_statuses=all_statuses, stly_all_statuses=stly_all_statuses,
+        stly_canary_file=stly_canary_file)
 
 
 def _marg_weekly_drive_version(service, file_id):
@@ -27406,6 +27485,7 @@ def _marg_weekly_make_sheet(report_month, state):
     notes=['Weekly figures are cumulative MTD snapshots. Do not add weeks together.',
            'Expired/denied amounts are tracked separately from approved revenue.',
            'Blank status columns mean the export did not establish those amounts.',
+           'STLY combines the supplied Oaky and Canary upsell exports.',
            f'First reporting slot: Week {state["firstWeek"]}; earlier unrun weeks stay blank.']
     for r,text in enumerate(notes,13):
         ws.merge_cells(start_row=r,start_column=24,end_row=r,end_column=27)
@@ -27523,7 +27603,8 @@ def _marg_merge_weekly_sheet(original_bytes, weekly_bytes, sheet_name):
 def margaritaville_build_weekly_update(workbook_bytes, report_month, week_slot,
                                       week_date, oaky_file, stly_oaky_file=None,
                                       messaging=None, month_end=False,
-                                      all_statuses=False, stly_all_statuses=False):
+                                      all_statuses=False, stly_all_statuses=False,
+                                      stly_canary_file=None):
     """Build one explicit weekly MTD snapshot, including a first run in Week 3."""
     week_slot = int(week_slot)
     report_month = datetime.date(report_month.year, report_month.month, 1)
@@ -27558,6 +27639,10 @@ def margaritaville_build_weekly_update(workbook_bytes, report_month, week_slot,
         current = margaritaville_parse_weekly_oaky(oaky_file, report_month, cutoff, by_deal=False, all_statuses=all_statuses)
         if prior:
             prior = margaritaville_parse_weekly_oaky(stly_oaky_file, prior_month, prior_cutoff, by_deal=False, all_statuses=stly_all_statuses)
+    prior_oaky = prior
+    prior_canary = (margaritaville_parse_weekly_canary(stly_canary_file, prior_month, prior_cutoff)
+                    if stly_canary_file is not None else None)
+    prior = _marg_weekly_combine_stly(prior_oaky, prior_canary)
     state['grouping'] = grouping
     if not any(state['dates']):
         state['firstWeek'] = week_slot
@@ -27605,6 +27690,8 @@ def margaritaville_build_weekly_update(workbook_bytes, report_month, week_slot,
                   if state['stlyDates'][idx] else None)
     return output, {'week': week_slot, 'through': cutoff, 'currentRevenue': current['total'],
                     'stlyRevenue': stly_total,
+                    'stlyOakyRevenue': prior_oaky['total'] if prior_oaky is not None else None,
+                    'stlyCanaryRevenue': prior_canary['total'] if prior_canary is not None else None,
                     'statusTotals': current['statusTotals'], 'hasCounts': current['hasCounts'], 'latestRevenueDate': current['latest'],
                     'categories': [x['name'] for x in state['records'].values()]}
 
@@ -27624,7 +27711,7 @@ def _marg_weekly_drive_target(service, report_month):
 
 def _render_margaritaville_weekly_tab():
     st.markdown('### Margaritaville — Weekly Oaky Reporting')
-    st.caption('Upsells come only from Oaky. Canary is used only for messaging. '
+    st.caption('Current-year upsells come only from Oaky. STLY can combine Oaky and Canary upsells. '
                'Each week is a cumulative month-to-date snapshot, as in Hotel 1620’s tracker.')
     options = _ar_status_month_options(18)
     report_month = st.selectbox('Report month', options,
@@ -27658,13 +27745,18 @@ def _render_margaritaville_weekly_tab():
     with c2:
         prior = st.file_uploader('Oaky — STLY month-to-date revenue (optional)',
             type=['csv','xlsx'], key='marg_weekly_oaky_prior')
+        prior_canary = st.file_uploader('Canary — STLY month-to-date upsells (optional)',
+            type=['csv','xlsx'], key='marg_weekly_canary_prior')
+    st.caption('STLY totals combine the supplied Oaky and Canary exports for the same prior-year cutoff. '
+               'Upload both when last year used both systems. Canary uses Arrival Date, Item, Status and Revenue, '
+               'as in the other hotels’ reports. No current-year Canary upsell export is needed.')
     st.caption('Use the detailed Oaky export with Deal Title, Revenue Date, Total Quantity, '
                'Revenue in Hotel Currency and Request Status. Only Approved rows count. '
                'Revenue-only category exports are also supported, with counts left blank. '
                'Missing STLY is not treated as $0.')
     all_statuses = st.checkbox('Current-year export includes all statuses (Approved, Expired and Denied)',
         value=False, key='marg_weekly_all_statuses')
-    stly_all_statuses = st.checkbox('STLY export includes all statuses (Approved, Expired and Denied)',
+    stly_all_statuses = st.checkbox('STLY Oaky export includes all statuses (Approved, Expired and Denied)',
         value=False, key='marg_weekly_stly_all_statuses')
     st.caption('Leave these unchecked for approved-only exports. Expired and denied amounts '
                'are blank until supplied; they are never added to approved revenue.')
@@ -27683,8 +27775,8 @@ def _render_margaritaville_weekly_tab():
     # be applied after selecting another month/week or replacing an export.
     def digest(file):
         return hashlib.sha256(_ar_upload_bytes(file)).hexdigest() if file is not None else None
-    signature = ('marg-weekly-status-v3', report_month.isoformat(), slot, week_date.isoformat(), source,
-                 digest(reference), digest(current), digest(prior), all_statuses, stly_all_statuses, tuple(sorted(messaging.items())))
+    signature = ('marg-weekly-status-v4', report_month.isoformat(), slot, week_date.isoformat(), source,
+                 digest(reference), digest(current), digest(prior), digest(prior_canary), all_statuses, stly_all_statuses, tuple(sorted(messaging.items())))
     if st.session_state.get('marg_weekly_signature') != signature:
         st.session_state.pop('marg_weekly_result', None)
     if st.button('Build Margaritaville Weekly Update', key='marg_weekly_build', type='primary',
@@ -27701,7 +27793,7 @@ def _render_margaritaville_weekly_tab():
             out, summary = margaritaville_build_weekly_update(
                 base, report_month, slot, week_date, current, prior,
                 messaging=messaging, month_end=slot == 5,
-                all_statuses=all_statuses, stly_all_statuses=stly_all_statuses)
+                all_statuses=all_statuses, stly_all_statuses=stly_all_statuses, stly_canary_file=prior_canary)
             st.session_state['marg_weekly_result'] = {'bytes': out, 'base': base,
                 'target': target, 'summary': summary}
             st.session_state['marg_weekly_signature'] = signature
@@ -27713,6 +27805,9 @@ def _render_margaritaville_weekly_tab():
         st.success(f'Week {summary["week"]} through {summary["through"]:%b %d}: '
                    f'Oaky revenue ${summary["currentRevenue"]:,.2f}' +
                    (f'; STLY ${summary["stlyRevenue"]:,.2f}.' if summary['stlyRevenue'] is not None else '. STLY not supplied.'))
+        for label, key in [('Oaky', 'stlyOakyRevenue'), ('Canary', 'stlyCanaryRevenue')]:
+            if summary.get(key) is not None:
+                st.caption(f'STLY {label} approved revenue: ${summary[key]:,.2f}')
         for status, amount in summary.get('statusTotals', {}).items():
             if amount is None:
                 st.caption(f'{status.title()} revenue: not established by this export.')
@@ -27732,7 +27827,8 @@ def _render_margaritaville_weekly_tab():
                 rebased, save_summary = margaritaville_rebase_weekly_update(
                     result['base'], live, report_month, slot, week_date,
                     current, prior, messaging=messaging, month_end=slot == 5,
-                all_statuses=all_statuses, stly_all_statuses=stly_all_statuses)
+                    all_statuses=all_statuses, stly_all_statuses=stly_all_statuses,
+                    stly_canary_file=prior_canary)
                 if _marg_weekly_drive_version(svc, target['file_id']) != version:
                     raise ValueError('The workbook changed during saving. Rebuild before trying again.')
                 drive_upload(svc, target['file_id'], rebased, target['file_name'])
