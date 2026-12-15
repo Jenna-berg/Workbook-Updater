@@ -4950,12 +4950,12 @@ def build_forecast_change_plan(df, ws, rob_wb=None, is_wk1=False):
     return changes, warnings
 
 
-def build_next_month_forecast_plan(df, ws):
+def build_next_month_forecast_plan(df, ws, target_month=None, as_of=None):
     """For weeks 3 & 4: write Rooms Sold and ADR OTB (rows located by title,
     not a fixed offset) for ALL dates in the next month (everything in the CSV
     beyond the current month). Also writes the As-of date and pick-up tracking row.
     """
-    today = datetime.date.today()
+    today = as_of or datetime.date.today()
     current_month_end = (today.replace(day=1) + datetime.timedelta(days=32)).replace(day=1) - datetime.timedelta(days=1)
 
     rows = locate_forecast_rows(ws)
@@ -4986,7 +4986,10 @@ def build_next_month_forecast_plan(df, ws):
 
     for d, col in col_map.items():
         # Only next month dates (after current month end)
-        if d <= current_month_end:
+        if target_month is not None:
+            if (d.year, d.month) != (target_month.year, target_month.month):
+                continue
+        elif d <= current_month_end:
             continue
         if d not in daily_rows:
             continue
@@ -13923,13 +13926,15 @@ def _rob_budget_values_for_month(service, hotel_id, hotel_name, target_month):
             continue
         seen.add(key)
 
-        result, err = resolve_drive_workbook(
-            service,
-            hotel_id,
-            hotel_name,
-            "ROB",
-            month_date=source_month,
-        )
+        if source_month.year < target_month.year:
+            result, err = resolve_next_year_rob_workbook(
+                service, hotel_id, hotel_name,
+                report_month=source_month, tracked_year=target_month.year,
+            )
+        else:
+            result, err = resolve_drive_workbook(
+                service, hotel_id, hotel_name, "ROB", month_date=source_month,
+            )
         if err or not result:
             last_err = err
             continue
@@ -13948,6 +13953,13 @@ def _rob_budget_values_for_month(service, hotel_id, hotel_name, target_month):
                 io.BytesIO(raw),
                 data_only=False,
             )
+
+            actual_year = _rob_tracking_year(wb_formulas)
+            if actual_year is None:
+                actual_year = _rob_tracking_year(wb_values)
+            if actual_year != target_month.year:
+                last_err = f'{file_name}: ROB tracks {actual_year}, expected {target_month.year}.'
+                continue
 
             sheet = next(
                 (s for s in ROB_SHEETS if s in wb_values.sheetnames),
@@ -13995,18 +14007,8 @@ def _rob_budget_values_for_month(service, hotel_id, hotel_name, target_month):
                 "source_sheet": sheet,
             }
 
-            missing = [
-                cell.upper()
-                for cell in ("c29", "d29", "c30", "d30")
-                if vals[cell] is None
-            ]
-            if missing:
-                last_err = (
-                    f"{file_name}: could not read ROB budget value(s) for "
-                    f"{target_month:%B}: {', '.join(missing)}."
-                )
-                continue
-
+            # Blanks in the newest valid same-year ROB are authoritative.
+            # Never replace an unentered budget with an older year's figures.
             return vals, None
         except Exception as e:
             last_err = f"{file_name}: could not read ROB budget — {e}"
@@ -14046,10 +14048,10 @@ def _write_forecast_budget_block(
         return "Could not find FCST-WK1 in the Forecast workbook."
 
     ws = wb[sheet]
-    ws["C29"] = int(round(values["c29"]))
-    ws["D29"] = round(values["d29"], 2)
-    ws["C30"] = int(round(values["c30"]))
-    ws["D30"] = round(values["d30"], 2)
+    ws["C29"] = int(round(values["c29"])) if values["c29"] is not None else None
+    ws["D29"] = round(values["d29"], 2) if values["d29"] is not None else None
+    ws["C30"] = int(round(values["c30"])) if values["c30"] is not None else None
+    ws["D30"] = round(values["d30"], 2) if values["d30"] is not None else None
     return None
 
 
@@ -14117,7 +14119,7 @@ def _reset_new_forecast_month_template(wb):
             wb,
             date_row=rows["date_row"],
         )
-        data_cols = sorted(set(col_map.values())) if col_map else list(range(2, 33))
+        data_cols = list(range(2, 33))
 
         # Find the manual entry rows that are not already returned by
         # locate_forecast_rows.
@@ -14166,6 +14168,8 @@ def _reset_new_forecast_month_template(wb):
         # month. Keep every formula/label intact, but remove literal numeric
         # or date entries from the daily data columns.
         for r in range(45, min(ws.max_row, 120) + 1):
+            if isinstance(ws.cell(r, 1).value, (datetime.date, datetime.datetime)):
+                ws.cell(r, 1).value = f'=A{rows["as_of_row"]}'
             for c in data_cols:
                 cell = ws.cell(r, c)
                 value = cell.value
@@ -14176,6 +14180,50 @@ def _reset_new_forecast_month_template(wb):
 
     return wb
 
+
+
+def _prepare_forecast_calendar_month(wb, target_month, force_reset=False):
+    """Reset stale monthly inputs before week selection; retain live matching months."""
+    target_month = target_month.replace(day=1)
+    first = next((wb[name] for name in FORECAST_SHEETS if name in wb.sheetnames), None)
+    rows = locate_forecast_rows(first) if first is not None else None
+    existing = parse_any_date(first.cell(rows['date_row'], 2).value) if rows else None
+    stale = existing is not None and existing.replace(day=1) != target_month
+    if force_reset or stale:
+        _reset_new_forecast_month_template(wb)
+        clear_tab_colors(wb, FORECAST_SHEETS)
+        if first is not None:
+            # These four literals can belong to the copied previous month.
+            for address in ('C29', 'D29', 'C30', 'D30'):
+                first[address] = None
+    _hilton_repair_forecast_calendar(wb, target_month)
+    return bool(force_reset or stale)
+
+
+def _snt_future_forecast_job(service, hotel_id, hotel_name, target_month,
+                             df, file_id, file_name, raw, as_of=None):
+    """Prepare an exact future month and keep original bytes available for undo."""
+    wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=False,
+                                keep_vba=str(file_name).lower().endswith('.xlsm'))
+    reset = _prepare_forecast_calendar_month(wb, target_month)
+    available = [name for name in FORECAST_SHEETS if name in wb.sheetnames]
+    if not available:
+        raise ValueError('Forecast workbook has no weekly tabs.')
+    sheet = first_unhighlighted_forecast_sheet(wb, available) or available[0]
+    changes, warnings = build_next_month_forecast_plan(
+        df, wb[sheet], target_month=target_month, as_of=as_of)
+    if not any(not c.get('skip_reason') and c['label'].startswith('Rooms Sold (future)')
+               for c in changes):
+        raise ValueError(f'No daily BOB data matched {target_month:%B %Y}; Forecast was not queued.')
+    budget_err = _write_forecast_budget_block(wb, service, hotel_id, hotel_name, target_month)
+    if budget_err:
+        warnings.append(budget_err)
+    if reset:
+        warnings.append('Copied prior-month entries cleared; starting this month in Week 1.')
+    prepared = io.BytesIO()
+    wb.save(prepared)
+    return {'file_id': file_id, 'file_name': file_name, 'wb_bytes': prepared.getvalue(),
+            'original_wb_bytes': raw, 'sheet': sheet, 'changes': changes, 'warnings': warnings}
 
 
 def setup_new_forecast_month(
@@ -14326,8 +14374,7 @@ def setup_new_forecast_month(
         # week tab. A fresh next-month file must start clean; otherwise the
         # app appears to "pre-fill" Estimated Pick Up, Forecast ADR, actuals,
         # and pickup history from the old month.
-        if newly_created:
-            _reset_new_forecast_month_template(wb)
+        _prepare_forecast_calendar_month(wb, target_month, force_reset=newly_created)
 
         sheet = (
             FORECAST_SHEETS[0]
@@ -25842,66 +25889,13 @@ with tab_weekly:
 
                 fm_file_id, fm_file_name = fm_result
                 fm_bytes = drive_download(svc, fm_file_id)
-                fm_wb = openpyxl.load_workbook(
-                    io.BytesIO(fm_bytes),
-                    data_only=False,
-                )
-                fm_avail = [
-                    s for s in FORECAST_SHEETS
-                    if s in fm_wb.sheetnames
-                ]
-                fm_auto = first_unhighlighted_forecast_sheet(
-                    fm_wb,
-                    fm_avail,
-                )
-                fm_sheet = fm_auto or fm_avail[0]
-
-                fm_changes, fm_warnings = build_next_month_forecast_plan(
-                    df,
-                    fm_wb[fm_sheet],
-                )
-
-                # Month Ending Forecast table — use the matching target month.
-                fm_is_wk1 = (fm_sheet == FORECAST_SHEETS[0])
-                if fm_is_wk1:
-                    fm_rob_result, _ = resolve_drive_workbook(
-                        svc,
-                        hotel_id,
-                        hotel_sel,
-                        "ROB",
-                        month_date=future_month_dt,
+                try:
+                    all_plans[f"Forecast ({future_month_dt:%b %Y})"] = _snt_future_forecast_job(
+                        svc, hotel_id, hotel_sel, future_month_dt, df,
+                        fm_file_id, fm_file_name, fm_bytes,
                     )
-
-                    if fm_rob_result:
-                        fm_rob_wb = openpyxl.load_workbook(
-                            io.BytesIO(
-                                drive_download(svc, fm_rob_result[0])
-                            ),
-                            data_only=True,
-                        )
-                        extra, extra_warn = build_forecast_change_plan(
-                            df,
-                            fm_wb[fm_sheet],
-                            rob_wb=fm_rob_wb,
-                            is_wk1=True,
-                        )
-                        fm_changes += [
-                            c for c in extra
-                            if "Month End Forecast"
-                            in c.get("label", "")
-                        ]
-                        fm_warnings += extra_warn
-
-                all_plans[
-                    f"Forecast ({future_month_dt:%b %Y})"
-                ] = {
-                    "file_id": fm_file_id,
-                    "file_name": fm_file_name,
-                    "wb_bytes": fm_bytes,
-                    "sheet": fm_sheet,
-                    "changes": fm_changes,
-                    "warnings": fm_warnings,
-                }
+                except ValueError as exc:
+                    st.warning(f"{future_month_dt:%B %Y} Forecast: {exc}")
 
         return all_plans
 
@@ -25923,11 +25917,13 @@ with tab_weekly:
             try:
                 wb_apply = openpyxl.load_workbook(io.BytesIO(plan["wb_bytes"]), data_only=False)
                 # Snapshot originals BEFORE writing
-                snap = _snapshot_changes(wb_apply, plan["sheet"], plan["changes"])
+                snapshot_wb = (openpyxl.load_workbook(io.BytesIO(plan["original_wb_bytes"]), data_only=False)
+                               if plan.get("original_wb_bytes") is not None else wb_apply)
+                snap = _snapshot_changes(snapshot_wb, plan["sheet"], plan["changes"])
                 undo_snapshot[wb_type] = {
                     "file_id":   plan["file_id"],
                     "file_name": plan["file_name"],
-                    "wb_bytes":  plan["wb_bytes"],   # clean pre-write bytes
+                    "wb_bytes":  plan.get("original_wb_bytes", plan["wb_bytes"]),   # clean pre-write bytes
                     "sheet":     plan["sheet"],
                     "cells":     snap,
                 }
