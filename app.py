@@ -18722,6 +18722,7 @@ def _hilton_ancillary_add_month_sheet(
     nor1_current_file,
     lobby_file,
     nor1_stly_file,
+    lobby_stly_file=None,
 ):
     """Add one Hilton ancillary month tab to an existing workbook.
 
@@ -18731,7 +18732,7 @@ def _hilton_ancillary_add_month_sheet(
 
     Rules retained from the corrected Hilton monthly reports:
       - Current rows = Lobby add-ons (except Self-Parking) + current NOR1.
-      - STLY rows = STLY NOR1 only.
+      - STLY rows = STLY Lobby add-ons (except Self-Parking) + STLY NOR1.
       - Main/STLY average TOTAL = AVERAGE of row averages.
       - Variance is formula-driven.
       - Current-only rows carry through as positive variance.
@@ -18755,19 +18756,22 @@ def _hilton_ancillary_add_month_sheet(
         report_month=stly_month,
     )
 
+    stly_lobby = (hilton_ancillary_parse_lobby(lobby_stly_file, report_month=stly_month)
+                  if lobby_stly_file is not None else {'rows': [], 'self_parking': None, 'inn_codes': []})
+
+    def comparison_key(row):
+        # The same offer title can occur in both systems; compare each source
+        # against its own prior-year row rather than reusing the first match.
+        return (_ar_norm(row.get('source')), _hilton_ar_variance_key(row['name']))
+
     main_rows = [
         *[dict(r) for r in lobby["rows"]],
         *[dict(r) for r in current_nor1["rows"]],
     ]
     main_rows.sort(key=_hilton_ar_main_sort_key)
 
-    stly_rows = [dict(r) for r in stly_nor1["rows"]]
-    stly_rows.sort(
-        key=lambda r: (
-            _ar_norm(r.get("reporting_type")),
-            _ar_norm(r.get("name")),
-        )
-    )
+    stly_rows = [dict(r) for r in stly_lobby["rows"] + stly_nor1["rows"]]
+    stly_rows.sort(key=_hilton_ar_main_sort_key)
 
     sheet_name = report_month.strftime("%b").upper()
     if sheet_name in wb.sheetnames:
@@ -18826,7 +18830,7 @@ def _hilton_ancillary_add_month_sheet(
         for c in range(1, 6):
             ws.cell(i, c).border = border
         current_row_by_key.setdefault(
-            _hilton_ar_variance_key(row["name"]),
+            comparison_key(row),
             i,
         )
 
@@ -18939,7 +18943,7 @@ def _hilton_ancillary_add_month_sheet(
         for c in range(1, 6):
             ws.cell(i, c).border = border
         stly_row_by_key.setdefault(
-            _hilton_ar_variance_key(row["name"]),
+            comparison_key(row),
             i,
         )
 
@@ -19009,7 +19013,7 @@ def _hilton_ancillary_add_month_sheet(
     used_stly_keys = set()
 
     for cur in main_rows:
-        key = _hilton_ar_variance_key(cur["name"])
+        key = comparison_key(cur)
         variance_specs.append({
             "name": cur["name"],
             "current_row": current_row_by_key.get(key),
@@ -19019,7 +19023,7 @@ def _hilton_ancillary_add_month_sheet(
             used_stly_keys.add(key)
 
     for stly in stly_rows:
-        key = _hilton_ar_variance_key(stly["name"])
+        key = comparison_key(stly)
         if key in used_stly_keys or key in current_row_by_key:
             continue
         variance_specs.append({
@@ -19148,6 +19152,18 @@ def _hilton_ancillary_add_month_sheet(
         parking_row=(p_row if parking else None),
     )
 
+    for offset, item in enumerate(stly_rows):
+        if str(item.get('source') or '').upper() == 'LOBBY':
+            ws.cell(stly_start + offset, 1).fill = PatternFill('solid', fgColor='3C78D8')
+
+    stly_parking = stly_lobby.get('self_parking')
+    if stly_parking:
+        parking_stly_row = (p_row + 1) if parking else max(10, 4 + len(front_desk_years) + 2)
+        for col, value in [(8, f"{stly_parking['name']} STLY"),
+                           (9, stly_parking['count']), (10, stly_parking['revenue'])]:
+            ws.cell(parking_stly_row, col, value).border = border
+        ws.cell(parking_stly_row, 10).number_format = '$#,##0.00'
+
     expected_inn = HILTON_INNCODES.get(property_name)
     warnings = []
     if (
@@ -19160,6 +19176,11 @@ def _hilton_ancillary_add_month_sheet(
             f"do not include expected {expected_inn} for {property_name}."
         )
 
+    if (stly_lobby['inn_codes'] and expected_inn
+            and expected_inn not in stly_lobby['inn_codes']):
+        warnings.append(f"STLY Lobby report InnCode(s) {', '.join(stly_lobby['inn_codes'])} "
+                        f"do not include expected {expected_inn} for {property_name}.")
+
     return {
         "month": report_month,
         "sheet": sheet_name,
@@ -19167,6 +19188,7 @@ def _hilton_ancillary_add_month_sheet(
         "stlyRows": stly_rows,
         "varianceRows": variance_rows,
         "selfParking": parking,
+        "selfParkingSTLY": stly_parking,
         "warnings": warnings,
         "currentTotalCount": sum(r["count"] for r in main_rows),
         "currentTotalRevenue": sum(r["revenue"] for r in main_rows),
@@ -19381,7 +19403,7 @@ def _hilton_apply_existing_report_format(
         for c in (3, 4, 5):
             ws.cell(r, c).number_format = currency_fmt
 
-    # STLY rows are NOR1 rows.
+    # Base STLY style; Hilton Lobby row colors are applied by the caller.
     for r in range(stly_start, stly_total_row):
         ws.cell(r, 1).fill = PatternFill("solid", fgColor=DARK_BLUE)
         ws.cell(r, 1).font = Font(
@@ -19528,7 +19550,7 @@ def hilton_ancillary_build_multi_month_report(
     """Build one workbook with one Hilton ancillary tab per selected month.
 
     month_inputs is a list of dictionaries containing:
-      report_month, nor1_current_file, lobby_file, nor1_stly_file.
+      report_month, nor1_current_file, lobby_file, nor1_stly_file, lobby_stly_file.
     """
     wb = openpyxl.Workbook()
     # Remove the default sheet after the first real month tab is added.
@@ -19546,6 +19568,7 @@ def hilton_ancillary_build_multi_month_report(
             nor1_current_file=item["nor1_current_file"],
             lobby_file=item["lobby_file"],
             nor1_stly_file=item["nor1_stly_file"],
+            lobby_stly_file=item.get("lobby_stly_file"),
         )
         summaries.append(summary)
 
@@ -19568,6 +19591,7 @@ def hilton_ancillary_build_report(
     nor1_stly_file,
     dashboard_file=None,
     historical_front_desk=None,
+    lobby_stly_file=None,
 ):
     output, summaries = hilton_ancillary_build_multi_month_report(
         property_name,
@@ -19576,6 +19600,7 @@ def hilton_ancillary_build_report(
             "nor1_current_file": nor1_current_file,
             "lobby_file": lobby_file,
             "nor1_stly_file": nor1_stly_file,
+            "lobby_stly_file": lobby_stly_file,
         }],
     )
     return output, summaries[0]
@@ -26069,9 +26094,9 @@ with tab_weekly:
 def _render_arev_hilton_tab():
     st.markdown("### Hilton — NOR1 + Lobby Report Builder")
     st.caption(
-        "Build several Hilton ancillary months at once using three "
-        "grouped source files for the hotel: current NOR1, Lobby Add-ons, "
-        "and STLY NOR1. Front Desk Upsell and Expired Revenue cells are built "
+        "Build several Hilton ancillary months at once using four "
+        "grouped source files for the hotel: current-year and STLY NOR1 plus current-year and STLY Lobby Add-ons. "
+        "Front Desk Upsell and Expired Revenue cells are built "
         "into the report but left blank for manual entry in Excel."
     )
 
@@ -26103,13 +26128,13 @@ def _render_arev_hilton_tab():
         ),
     )
 
-    st.markdown("**Upload three grouped source files**")
+    st.markdown("**Upload four grouped source files**")
     st.caption(
         "Each file can contain every month selected above. The tool "
         "splits NOR1 by Report Date and Lobby by Stay Date."
     )
 
-    gc1, gc2, gc3 = st.columns(3)
+    gc1, gc2 = st.columns(2)
 
     with gc1:
         har_nor1_current = st.file_uploader(
@@ -26120,22 +26145,30 @@ def _render_arev_hilton_tab():
 
     with gc2:
         har_lobby = st.file_uploader(
-            "Lobby Add-ons — all selected months",
+            "Current-Year Lobby Add-ons — all selected months",
             type=["xlsx"],
             key="har_lobby_grouped",
         )
 
-    with gc3:
+    with gc1:
         har_nor1_stly = st.file_uploader(
             "STLY NOR1 — matching prior-year months",
             type=["xlsx"],
             key="har_nor1_stly_grouped",
         )
 
+    with gc2:
+        har_lobby_stly = st.file_uploader(
+            "STLY Lobby Add-ons — matching prior-year months",
+            type=["xlsx"],
+            key="har_lobby_stly_grouped",
+        )
+
     all_ready = bool(har_months) and all([
         har_nor1_current is not None,
         har_lobby is not None,
         har_nor1_stly is not None,
+        har_lobby_stly is not None,
     ])
 
     month_uploads = []
@@ -26150,6 +26183,7 @@ def _render_arev_hilton_tab():
             "nor1_current_file": har_nor1_current,
             "lobby_file": har_lobby,
             "nor1_stly_file": har_nor1_stly,
+            "lobby_stly_file": har_lobby_stly,
         })
 
     if st.button(
@@ -26292,7 +26326,7 @@ def _render_arev_hilton_tab():
                         "currentTotalRevenue",
                         0,
                     ),
-                    "STLY NOR1 Revenue": hs.get(
+                    "STLY Revenue (NOR1 + Lobby)": hs.get(
                         "stlyTotalRevenue",
                         0,
                     ),
