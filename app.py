@@ -27220,6 +27220,137 @@ def _marg_weekly_combine_stly(oaky, canary):
             'coverage': coverage}
 
 
+def _marg_manual_offer_name(name):
+    """Recognize the loose descriptions used by the manual commission tracker."""
+    raw = str(name or '').lower()
+    text = re.sub(r'[^a-z0-9]', '', raw)
+    if re.search(r'\beci\b', raw):
+        return 'Early Check-In'
+    if re.search(r'\blco\b', raw):
+        return 'Late Checkout'
+    for needles, label in [
+        (('early',), 'Early Check-In'),
+        (('latecheckout', 'latecheck'), 'Late Checkout'),
+        (('roomupgrade', 'upgrade'), 'Room Upgrade'),
+        (('champagne', 'champagane', 'champange'), 'Champagne'),
+        (('milkandcookies', 'milkcookies'), 'Milk & Cookies'),
+        (('spacredit',), 'Spa Credits'),
+        (('birthday',), 'Birthday Amenity'),
+        (('anniversary',), 'Anniversary Amenity'),
+    ]:
+        if any(needle in text for needle in needles):
+            return label
+    return str(name or '').strip()
+
+
+def margaritaville_parse_manual_addons(uploaded_file, report_month, cutoff, count_sales=False):
+    """Read the same flat Google Form export used by Hotel 1620."""
+    raw = _ar_file_rows(uploaded_file)
+    if not raw:
+        raise ValueError('Commission form export is empty.')
+    # Reuse 1620's required headers and posting-date convention.
+    _plymouth_parse_commission_form(raw, report_month.replace(day=1), cutoff)
+    header_index, h = next((i, _ar_header_map(row)) for i, row in enumerate(raw[:15])
+        if _ar_col(_ar_header_map(row), ['Agent Name']) >= 0
+        and _ar_col(_ar_header_map(row), ['Add On Revenue Posting Date', 'Add-On Revenue Posting Date']) >= 0
+        and _ar_col(_ar_header_map(row), ['Add On Revenue Amount Posted', 'Add-On Revenue Amount Posted']) >= 0)
+    di = _ar_col(h, ['Add On Revenue Posting Date', 'Add-On Revenue Posting Date'])
+    ri = _ar_col(h, ['Add On Revenue Amount Posted', 'Add-On Revenue Amount Posted'])
+    ai = _ar_col(h, ['Agent Name'])
+    ni = _ar_col(h, ['Add On', 'Add-On', 'Add On Name', 'Add-On Name', 'Add On Type',
+                     'Add-On Type', 'Type of Add On', 'Type of Add-On', 'Add on/Upsell',
+                     'Add On Description', 'Add-On Description', 'Description', 'Item',
+                     'Add On Purchased', 'Add-On Purchased', 'Type of Upsell', 'Upsell Type'])
+    if ni < 0:
+        candidates = [col for label, col in h.items()
+                      if ('add on' in label or 'addon' in label.replace(' ', '') or 'upsell' in label)
+                      and not any(word in label for word in ('amount', 'date', 'revenue', 'commission', 'quantity'))]
+        if len(candidates) == 1:
+            ni = candidates[0]
+    if ni < 0:
+        raise ValueError('The commission form needs an Add On name/type/description column '
+                         'so the revenue can be mapped to the main offer table.')
+    qi = _ar_col(h, ['Quantity', 'Units', 'Count'])
+    ti = _ar_col(h, ['Timestamp', 'Submission ID', 'Response ID'])
+    ci = _ar_col(h, ['Confirmation #', 'Confirmation Number', 'Reservation Number'])
+    notes_i = _ar_col(h, ['Notes', 'Comments', 'Additional Notes'])
+    entries, seen, duplicates = [], set(), 0
+    for index, row in enumerate(raw[header_index + 1:], header_index + 2):
+        def value(col):
+            return row[col] if 0 <= col < len(row) else None
+        if not any(v not in (None, '') for v in row):
+            continue
+        posted = _plymouth_excel_date(value(di))
+        if posted is None:
+            raise ValueError(f'Commission form row {index}: invalid Add On Revenue Posting Date.')
+        if posted < report_month.replace(day=1) or posted > cutoff:
+            continue
+        raw_name = str(value(ni) or '').strip()
+        amount = _ar_num(value(ri))
+        if not raw_name or amount is None or not math.isfinite(amount):
+            raise ValueError(f'Commission form row {index}: add-on description or amount is missing/invalid.')
+        name = _marg_manual_offer_name(raw_name)
+        notes = str(value(notes_i) or '').lower()
+        adjustment = any(word in notes for word in ('difference', 'balance', 'oaky has', 'already in oaky'))
+        quantity = 0.0 if adjustment else 1.0 if count_sales else None
+        if not adjustment and qi >= 0 and value(qi) not in (None, ''):
+            quantity = _ar_num(value(qi))
+            if quantity is None or not math.isfinite(quantity) or quantity < 0:
+                raise ValueError(f'Commission form row {index}: invalid Quantity.')
+        # Without a response identifier, equal-price form rows can be separate sales.
+        response = str(value(ti) or '').strip()
+        if response:
+            fingerprint = (response, _ar_norm(value(ai)), str(value(ci) or ''), posted,
+                           _ar_norm(name), round(amount, 2))
+            if fingerprint in seen:
+                duplicates += 1
+                continue
+            seen.add(fingerprint)
+        entries.append({'row': index, 'original': raw_name, 'name': name, 'date': posted,
+                        'revenue': amount, 'count': quantity, 'adjustment': adjustment})
+    return {'entries': entries, 'total': round(sum(e['revenue'] for e in entries), 2),
+            'duplicates': duplicates}
+
+
+def _marg_manual_merge_sources(source):
+    """Consolidate recognized offer names at a common level for both years."""
+    if source is None:
+        return None
+    merged = collections.OrderedDict()
+    for item in source['items'].values():
+        name = _marg_manual_offer_name(item['name'])
+        key = _ar_norm(name)
+        if key not in merged:
+            merged[key] = dict(item, name=name)
+        else:
+            for field in ('count', 'revenue', 'expired', 'denied'):
+                a, b = merged[key].get(field), item.get(field)
+                merged[key][field] = a + b if a is not None and b is not None else None
+    return dict(source, items=merged)
+
+
+def _marg_manual_merge_state(state):
+    merged = collections.OrderedDict()
+    for item in state['records'].values():
+        name = _marg_manual_offer_name(item['name'])
+        key = _ar_norm(name)
+        if key not in merged:
+            merged[key] = dict(item, name=name,
+                current=[list(x) for x in item['current']], stly=[list(x) for x in item['stly']])
+        else:
+            for period in ('current', 'stly'):
+                for slot in range(5):
+                    left, right = merged[key][period][slot], item[period][slot]
+                    if right[1] is None:
+                        continue
+                    if left[1] is None:
+                        merged[key][period][slot] = list(right)
+                    else:
+                        merged[key][period][slot] = [a + b if a is not None and b is not None else None
+                                                   for a, b in zip(left, right)]
+    state['records'] = merged
+
+
 def _marg_weekly_read_state(workbook_bytes, report_month):
     """Read both prior two-column weekly blocks and expanded status blocks."""
     wb = openpyxl.load_workbook(io.BytesIO(workbook_bytes), data_only=False, read_only=True)
@@ -27245,6 +27376,8 @@ def _marg_weekly_read_state(workbook_bytes, report_month):
         state['dates'] = [get(5+i,meta) for i in range(5)]
         state['stlyDates'] = [get(11+i,meta) for i in range(5)]
         state['grouping'] = get(16,meta) or 'category'
+        state['manualMapping'] = bool(get(18,meta))
+        state['manualSlots'] = [bool(get(19+i,meta)) for i in range(5)]
         sr = next((i for i in range(1,len(rows)+1) if get(i,1)=='STLY'),None)
         vr = next((i for i in range(1,len(rows)+1) if get(i,1)=='VARIANCE'),None)
         if not sr or not vr:
@@ -27259,6 +27392,11 @@ def _marg_weekly_read_state(workbook_bytes, report_month):
                 width = 4 if expanded else 2
                 item[key] = [[get(r,2+slot*width+j) for j in range(width)] +
                               ([] if expanded else [None,None]) for slot in range(5)]
+        if not get(16,meta) and state['records']:
+            broad = {'early check in','late check out','late checkout','activity','food and beverages',
+                     'room upgrades','room upgrade','wellness credits'}
+            if any(_ar_norm(record['name']) not in broad for record in state['records'].values()):
+                state['grouping'] = 'deal'
         msgcol = 53 if expanded else 27 if get(17,26)=='PLYMOUTH_STYLE_V2' else 15
         for slot in range(5):
             for i,(_,key,_) in enumerate(MARG_WEEKLY_MESSAGE_FIELDS):
@@ -27266,6 +27404,13 @@ def _marg_weekly_read_state(workbook_bytes, report_month):
                     value=get(r,msgcol+slot)
                     if value is not None:
                         state['messaging'][slot][key+suffix]=value
+        latest=max((i for i,date in enumerate(state['dates']) if date),default=None)
+        if expanded and latest is not None:
+            for i,(_,key,_) in enumerate(MARG_WEEKLY_MESSAGE_FIELDS):
+                for column,suffix in [(25,''),(26,'STLY')]:
+                    value=get(4+i,column)
+                    if isinstance(value,(int,float)):
+                        state['messaging'][latest][key+suffix]=value
         return state
     finally:
         wb.close()
@@ -27407,7 +27552,8 @@ def margaritaville_rebase_weekly_update(preview_base, live_bytes, report_month,
                                       week_slot, week_date, oaky_file,
                                       stly_oaky_file=None, messaging=None, month_end=False,
                                       all_statuses=False, stly_all_statuses=False,
-                                      stly_canary_file=None):
+                                      stly_canary_file=None, manual_addons_file=None,
+                                      manual_count_sales=False):
     """Reapply the requested snapshot to the newest workbook if its slot is unchanged.
 
     Harmless re-exports and changes elsewhere do not block saving. Concurrent
@@ -27421,7 +27567,8 @@ def margaritaville_rebase_weekly_update(preview_base, live_bytes, report_month,
     return margaritaville_build_weekly_update(live_bytes, report_month, week_slot,
         week_date, oaky_file, stly_oaky_file, messaging=messaging, month_end=month_end,
         all_statuses=all_statuses, stly_all_statuses=stly_all_statuses,
-        stly_canary_file=stly_canary_file)
+        stly_canary_file=stly_canary_file, manual_addons_file=manual_addons_file,
+        manual_count_sales=manual_count_sales)
 
 
 def _marg_weekly_drive_version(service, file_id):
@@ -27431,6 +27578,37 @@ def _marg_weekly_drive_version(service, file_id):
     if not any(token):
         raise ValueError('Drive did not return a workbook version; rebuild before saving.')
     return token
+
+
+def _marg_weekly_prepare_rows(state):
+    """Sort offers and establish genuine zero revenue in previously reported slots."""
+    def nonzero(value):
+        return isinstance(value, (int, float)) and math.isfinite(value) and value != 0
+    records = state['records']
+    for period, date_key in [('current', 'dates'), ('stly', 'stlyDates')]:
+        for slot in range(5):
+            snapshots = [record[period][slot] for record in records.values()]
+            reported = bool(state[date_key][slot]) or any(nonzero(v) for row in snapshots for v in row)
+            if not reported:
+                continue
+            count_known = any(isinstance(row[0], (int, float)) for row in snapshots)
+            coverage = {j: bool([row for row in snapshots if row[1] is not None]) and
+                        all(isinstance(row[j], (int, float)) for row in snapshots if row[1] is not None)
+                        for j in (2, 3)}
+            for record in records.values():
+                row = record[period][slot]
+                if row[1] is None:
+                    row[1] = 0.0
+                    if row[0] is None and count_known:
+                        row[0] = 0.0
+                    for j in (2, 3):
+                        if row[j] is None and coverage[j]:
+                            row[j] = 0.0
+    # Remove a category only if neither year has activity in any entered week.
+    state['records'] = collections.OrderedDict(sorted(
+        ((key, record) for key, record in records.items()
+         if any(nonzero(v) for period in ('current', 'stly') for row in record[period] for v in row)),
+        key=lambda pair: (_ar_norm(pair[1]['name']), pair[1]['name'])))
 
 
 def _marg_weekly_make_sheet(report_month, state):
@@ -27443,10 +27621,8 @@ def _marg_weekly_make_sheet(report_month, state):
     light=Side(style='thin',color='FFB7B7B7')
     border=Border(left=light,right=light,top=light,bottom=light)
     ws.column_dimensions['A'].width=43
-    for c in range(2,22):ws.column_dimensions[get_column_letter(c)].width=12.5 if (c-2)%4==0 else 15
-    ws.column_dimensions['V'].width=15;ws.column_dimensions['W'].width=3
-    ws.column_dimensions['X'].width=43
-    for c in range(25,28):ws.column_dimensions[get_column_letter(c)].width=18
+    for c in range(2,23):ws.column_dimensions[get_column_letter(c)].width=8.88
+    for c in range(23,28):ws.column_dimensions[get_column_letter(c)].width=12.75
     for c in range(52,58):ws.column_dimensions[get_column_letter(c)].hidden=True
     def put(r,c,v=None,fill=None,bold=False,color='FF000000',fmt=None):
         cell=ws.cell(r,c,v);cell.font=Font(name='Calibri',size=10,bold=bold,color=color)
@@ -27456,14 +27632,37 @@ def _marg_weekly_make_sheet(report_month, state):
         return cell
     ws.merge_cells('A1:V1');put(1,1,f'Margaritaville Upsell Overview - {report_month:%B %Y}',blue,True,white)
     ws.row_dimensions[1].height=22
-    records=list(state['records'].values());n=max(6,len(records))
-    ct=4+n;sh=ct+3;sf=sh+2;st=sf+n;vh=st+3;vf=vh+2;vt=vf+n
+    _marg_weekly_prepare_rows(state)
+    records = list(state['records'].values())
+    def active(record, period):
+        return any(isinstance(v, (int, float)) and v != 0 for row in record[period] for v in row)
+    current_records = [record for record in records if active(record, 'current')]
+    stly_records = [record for record in records if active(record, 'stly')]
+    def zero_variance(record):
+        differences = []
+        for slot in range(5):
+            left, right = record['current'][slot], record['stly'][slot]
+            for a, b in zip(left, right):
+                if a is not None and b is not None:
+                    differences.append(a - b)
+                elif a is not None or b is not None:
+                    return False
+        return bool(differences) and all(value == 0 for value in differences)
+    variance_records = [record for record in records if not zero_variance(record)]
+    ct=4+len(current_records);sh=ct+1;sf=sh+2;st=sf+len(stly_records)
+    vh=st+1;vf=vh+2;vt=vf+len(variance_records)
     latest=max((i for i,d in enumerate(state['dates']) if d),default=None)
-    for header,first,total,title,key in [(2,4,ct,report_month.year,'current'),(sh,sf,st,'STLY','stly'),(vh,vf,vt,'VARIANCE','variance')]:
+    currency = '_("$"* #,##0.00_);_("$"* \\(#,##0.00\\);_("$"* "-"??_);_(@_)'
+    for header,first,total,title,key,section_records in [
+        (2,4,ct,report_month.year,'current',current_records),
+        (sh,sf,st,'STLY','stly',stly_records),
+        (vh,vf,vt,'VARIANCE','variance',variance_records),
+    ]:
+        n=len(section_records)
         put(header,1,title,'FFFF0000',True,white);put(header+1,1,'Upsell / Deal',blue,True,white)
         put(header,22,'AVERAGE',blue,True,white)
         put(header+1,22,'Approved $ / Count',blue,True,white)
-        ws.row_dimensions[header].height=21;ws.row_dimensions[header+1].height=30
+        ws.row_dimensions[header].height=21;ws.row_dimensions[header+1].height=44
         for slot in range(5):
             c0=2+4*slot;label=f'WK {slot+1}' if slot<4 else 'MONTH END'
             date=state['dates'][slot]
@@ -27472,31 +27671,59 @@ def _marg_weekly_make_sheet(report_month, state):
             put(header,c0,label,shades[slot],True,white if slot<3 else 'FF3F1313')
             for j,label in enumerate(['Approved Count','Approved Revenue $','Expired Revenue $','Denied Revenue $']):
                 put(header+1,c0+j,label,blue,True,white)
-                for i in range(n):
-                    r=first+i;record=records[i] if i<len(records) else None
-                    value=record[key][slot][j] if record and key!='variance' else None
-                    if key=='variance':
-                        L=get_column_letter(c0+j)
-                        value=f'=IF(OR({L}{4+i}="",{L}{sf+i}=""),"",{L}{4+i}-{L}{sf+i})'
-                    cell=put(r,c0+j,value,'FFD9D9D9' if j==0 else 'FFF3F3F3',fmt='#,##0' if j==0 else '$#,##0.00;($#,##0.00)')
-                    cell.border=border
                 L=get_column_letter(c0+j)
-                total_formula = (f'=IF(COUNT({L}{first}:{L}{total-1})<>COUNTA($A${first}:$A${total-1}),"",SUM({L}{first}:{L}{total-1}))'
-                                 if j >= 2 else f'=IF(COUNT({L}{first}:{L}{total-1})=0,"",SUM({L}{first}:{L}{total-1}))')
-                put(total,c0+j,total_formula,'FFF3F3F3',True,fmt='#,##0' if j==0 else '$#,##0.00;($#,##0.00)').border=border
-        for i in range(n):
-            name=records[i]['name'] if i<len(records) else None
-            put(first+i,1,name,navy,True,white).border=border
-            ws.row_dimensions[first+i].height=18*max(1,math.ceil(len(str(name or ''))/40))
+                for i,record in enumerate(section_records):
+                    r=first+i
+                    value=record[key][slot][j] if key!='variance' else None
+                    if key=='variance':
+                        a,b=record['current'][slot][j],record['stly'][slot][j]
+                        if a is not None and b is not None:
+                            # Name lookup stays correct when a new offer changes either list.
+                            left=(f'SUMIF($A$4:$A${ct-1},$A{r},{L}$4:{L}${ct-1})'
+                                  if current_records else '0')
+                            right=(f'SUMIF($A${sf}:$A${st-1},$A{r},{L}${sf}:{L}${st-1})'
+                                   if stly_records else '0')
+                            value=f'={left}-{right}'
+                    put(r,c0+j,value,'FFF3F3F3',fmt='#,##0' if j==0 else currency).border=border
+                if n:
+                    total_formula=(f'=IF(COUNT({L}{first}:{L}{total-1})<>COUNTA($A${first}:$A${total-1}),"",SUM({L}{first}:{L}{total-1}))'
+                                   if j>=2 or j==0 else
+                                   f'=IF(COUNT({L}{first}:{L}{total-1})=0,"",SUM({L}{first}:{L}{total-1}))')
+                else:
+                    total_formula=0 if state['dates' if key!='stly' else 'stlyDates'][slot] else None
+                put(total,c0+j,total_formula,'FFF3F3F3',True,fmt='#,##0' if j==0 else currency).border=border
+        for i,record in enumerate(section_records):
+            put(first+i,1,record['name'],navy,True,white).border=border
+            ws.row_dimensions[first+i].height=18*max(1,math.ceil(len(record['name'])/40))
         put(total,1,'TOTALS',navy,True,white).border=border
-        for r in list(range(first,total+1)):
+        for r in range(first,total+1):
             value=None
             if latest is not None:
                 C,R=get_column_letter(2+latest*4),get_column_letter(3+latest*4)
-                value=f'=IFERROR({R}{r}/{C}{r},"")' if key!='variance' else f'=IF(OR(V{4+r-first}="",V{sf+r-first}=""),"",V{4+r-first}-V{sf+r-first})'
-            put(r,22,value,bold=True,fmt='$#,##0.00;($#,##0.00)').border=border
+                if key!='variance':
+                    value=f'=IFERROR({R}{r}/{C}{r},"")'
+                elif r < total:
+                    record = section_records[r-first]
+                    left=(f'IFERROR(INDEX($V$4:$V${ct-1},MATCH($A{r},$A$4:$A${ct-1},0)),0)'
+                          if current_records else '0')
+                    right=(f'IFERROR(INDEX($V${sf}:$V${st-1},MATCH($A{r},$A${sf}:$A${st-1},0)),0)'
+                           if stly_records else '0')
+                    if all(isinstance(record[period][latest][0], (int,float))
+                           and record[period][latest][0] > 0
+                           and record[period][latest][1] is not None for period in ('current','stly')):
+                        value=f'={left}-{right}'
+                else:
+                    value=f'=IF(OR(V{ct}="",V{st}=""),"",V{ct}-V{st})'
+            put(r,22,value,bold=True,fmt=currency).border=border
         for r in [header+1,total]:
             for c in range(1,23):ws.cell(r,c).border=border
+    from openpyxl.formatting.rule import CellIsRule
+    if variance_records:
+        variance_range=f'B{vf}:V{vt}'
+        ws.conditional_formatting.add(variance_range, CellIsRule(operator='lessThan',formula=['0'],
+            fill=PatternFill('solid',fgColor='FFFFC7CE'),font=Font(color='FF9C0006')))
+        ws.conditional_formatting.add(variance_range, CellIsRule(operator='greaterThan',formula=['0'],
+            fill=PatternFill('solid',fgColor='FFC6EFCE'),font=Font(color='FF006100')))
     # Aligned, bounded messaging table; it cannot overlap the wider weekly grid.
     ws.merge_cells('X1:AA1');put(1,24,f'Margaritaville Messaging - {report_month:%B}',blue,True,white)
     ws.merge_cells('X2:AA2');put(2,24,f'Latest weekly snapshot: {state["dates"][latest] if latest is not None else "Not entered"}',bold=True)
@@ -27516,6 +27743,7 @@ def _marg_weekly_make_sheet(report_month, state):
            'Expired/denied amounts are tracked separately from approved revenue.',
            'Blank status columns mean the export did not establish those amounts.',
            'STLY combines the supplied Oaky and Canary upsell exports.',
+           'Commission-form additions, when uploaded, are included in approved revenue.',
            f'First reporting slot: Week {state["firstWeek"]}; earlier unrun weeks stay blank.']
     for r,text in enumerate(notes,13):
         ws.merge_cells(start_row=r,start_column=24,end_row=r,end_column=27)
@@ -27524,6 +27752,8 @@ def _marg_weekly_make_sheet(report_month, state):
     # Versioned metadata and complete messaging history are outside the visible tables.
     ws.cell(1,52,'MARGARITAVILLE_WEEKLY_OAKY_V2');ws.cell(2,52,report_month.year)
     ws.cell(3,52,report_month.month);ws.cell(4,52,state['firstWeek']);ws.cell(16,52,state.get('grouping','deal'))
+    ws.cell(18,52,state.get('manualMapping',False))
+    for slot in range(5):ws.cell(19+slot,52,state.get('manualSlots',[False]*5)[slot])
     for slot in range(5):
         ws.cell(5+slot,52,state['dates'][slot]);ws.cell(11+slot,52,state['stlyDates'][slot])
         for i,(_,key,_) in enumerate(MARG_WEEKLY_MESSAGE_FIELDS):
@@ -27607,7 +27837,22 @@ def _marg_merge_weekly_sheet(original_bytes, weekly_bytes, sheet_name):
             xf.set('xfId', '0')
             dest_xfs.append(xf)
         dest_xfs.set('count', str(len(dest_xfs)))
+        # Conditional-format style IDs are local to each workbook too.
+        source_dxfs = new_styles.find(f'{{{M}}}dxfs')
+        dest_dxfs = styles.find(f'{{{M}}}dxfs')
+        if dest_dxfs is None:
+            dest_dxfs = ET.Element(f'{{{M}}}dxfs', {'count': '0'})
+            before = next((i for i,node in enumerate(styles)
+                           if node.tag.rsplit('}',1)[-1] in ('tableStyles','colors','extLst')), len(styles))
+            styles.insert(before, dest_dxfs)
+        dxf_offset = len(dest_dxfs)
+        for child in source_dxfs if source_dxfs is not None else []:
+            dest_dxfs.append(deepcopy(child))
+        dest_dxfs.set('count', str(len(dest_dxfs)))
         sheet = ET.fromstring(new.read('xl/worksheets/sheet1.xml'))
+        for rule in sheet.iter(f'{{{M}}}cfRule'):
+            if rule.get('dxfId') is not None:
+                rule.set('dxfId', str(int(rule.get('dxfId')) + dxf_offset))
         for cell in sheet.iter(f'{{{M}}}c'):
             # Even unstyled cells must use the new workbook's default style.
             cell.set('s', str(int(cell.get('s', '0')) + style_offset))
@@ -27634,7 +27879,8 @@ def margaritaville_build_weekly_update(workbook_bytes, report_month, week_slot,
                                       week_date, oaky_file, stly_oaky_file=None,
                                       messaging=None, month_end=False,
                                       all_statuses=False, stly_all_statuses=False,
-                                      stly_canary_file=None):
+                                      stly_canary_file=None, manual_addons_file=None,
+                                      manual_count_sales=False):
     """Build one explicit weekly MTD snapshot, including a first run in Week 3."""
     week_slot = int(week_slot)
     report_month = datetime.date(report_month.year, report_month.month, 1)
@@ -27673,6 +27919,29 @@ def margaritaville_build_weekly_update(workbook_bytes, report_month, week_slot,
     prior_canary = (margaritaville_parse_weekly_canary(stly_canary_file, prior_month, prior_cutoff)
                     if stly_canary_file is not None else None)
     prior = _marg_weekly_combine_stly(prior_oaky, prior_canary)
+    oaky_total = current['total']
+    manual = None
+    if state.get('manualMapping') and manual_addons_file is None:
+        raise ValueError('Upload the cumulative commission-form export again for this month, '
+                         'so previously included manual revenue is not omitted.')
+    if manual_addons_file is not None:
+        manual = margaritaville_parse_manual_addons(
+            manual_addons_file, report_month, cutoff, count_sales=manual_count_sales)
+    if manual is not None or state.get('manualMapping'):
+        current = _marg_manual_merge_sources(current)
+        prior = _marg_manual_merge_sources(prior)
+        _marg_manual_merge_state(state)
+        state['manualMapping'] = True
+    if manual is not None:
+        for entry in manual['entries']:
+            key = _ar_norm(entry['name'])
+            item = current['items'].setdefault(key, {'name': entry['name'], 'revenue': 0.,
+                'count': 0., 'expired': None, 'denied': None})
+            item['revenue'] += entry['revenue']
+            if item.get('count') is not None:
+                item['count'] = item['count'] + entry['count'] if entry['count'] is not None else None
+        current['total'] = round(oaky_total + manual['total'], 2)
+        state.setdefault('manualSlots', [False]*5)[week_slot - 1] = True
     state['grouping'] = grouping
     if not any(state['dates']):
         state['firstWeek'] = week_slot
@@ -27719,6 +27988,9 @@ def margaritaville_build_weekly_update(workbook_bytes, report_month, week_slot,
     stly_total = (round(sum(r['stly'][idx][1] or 0 for r in state['records'].values()), 2)
                   if state['stlyDates'][idx] else None)
     return output, {'week': week_slot, 'through': cutoff, 'currentRevenue': current['total'],
+                    'oakyRevenue': oaky_total, 'manualRevenue': manual['total'] if manual else 0.,
+                    'manualEntries': manual['entries'] if manual else [],
+                    'manualDuplicates': manual['duplicates'] if manual else 0,
                     'stlyRevenue': stly_total,
                     'stlyOakyRevenue': prior_oaky['total'] if prior_oaky is not None else None,
                     'stlyCanaryRevenue': prior_canary['total'] if prior_canary is not None else None,
@@ -27741,7 +28013,7 @@ def _marg_weekly_drive_target(service, report_month):
 
 def _render_margaritaville_weekly_tab():
     st.markdown('### Margaritaville — Weekly Oaky Reporting')
-    st.caption('Current-year upsells come only from Oaky. STLY can combine Oaky and Canary upsells. '
+    st.caption('Current-year upsells combine Oaky with optional commission-form additions. STLY can combine Oaky and Canary upsells. '
                'Each week is a cumulative month-to-date snapshot, as in Hotel 1620’s tracker.')
     options = _ar_status_month_options(18)
     report_month = st.selectbox('Report month', options,
@@ -27777,6 +28049,15 @@ def _render_margaritaville_weekly_tab():
             type=['csv','xlsx'], key='marg_weekly_oaky_prior')
         prior_canary = st.file_uploader('Canary — STLY month-to-date upsells (optional)',
             type=['csv','xlsx'], key='marg_weekly_canary_prior')
+    manual_addons = st.file_uploader('Margaritaville Employee Commission Recognition Form Responses (optional)',
+        type=['csv','xlsx'], key='marg_weekly_manual_addons')
+    manual_count_sales = st.checkbox('Count each commission-form response as one additional upsell',
+        value=False, key='marg_weekly_manual_count_sales',
+        help='Adjustment/difference rows add revenue without another sale. An explicit Quantity column takes priority.')
+    st.caption('Use the same Google Form export format as Hotel 1620, including the add-on name/type. '
+               'Upload cumulative responses each week; revenue is filtered by Add On Revenue Posting Date. '
+               'Only amounts missing from Oaky belong here. Quantities stay blank unless supplied or explicitly counted above. '
+               'Recognized offer names are grouped across Oaky, form entries and STLY.')
     st.caption('STLY totals combine the supplied Oaky and Canary exports for the same prior-year cutoff. '
                'Upload both when last year used both systems. Canary uses Arrival Date, Item, Status and Revenue, '
                'as in the other hotels’ reports. No current-year Canary upsell export is needed.')
@@ -27805,8 +28086,8 @@ def _render_margaritaville_weekly_tab():
     # be applied after selecting another month/week or replacing an export.
     def digest(file):
         return hashlib.sha256(_ar_upload_bytes(file)).hexdigest() if file is not None else None
-    signature = ('marg-weekly-status-v4', report_month.isoformat(), slot, week_date.isoformat(), source,
-                 digest(reference), digest(current), digest(prior), digest(prior_canary), all_statuses, stly_all_statuses, tuple(sorted(messaging.items())))
+    signature = ('marg-weekly-status-v5', report_month.isoformat(), slot, week_date.isoformat(), source,
+                 digest(reference), digest(current), digest(prior), digest(prior_canary), digest(manual_addons), manual_count_sales, all_statuses, stly_all_statuses, tuple(sorted(messaging.items())))
     if st.session_state.get('marg_weekly_signature') != signature:
         st.session_state.pop('marg_weekly_result', None)
     if st.button('Build Margaritaville Weekly Update', key='marg_weekly_build', type='primary',
@@ -27823,7 +28104,7 @@ def _render_margaritaville_weekly_tab():
             out, summary = margaritaville_build_weekly_update(
                 base, report_month, slot, week_date, current, prior,
                 messaging=messaging, month_end=slot == 5,
-                all_statuses=all_statuses, stly_all_statuses=stly_all_statuses, stly_canary_file=prior_canary)
+                all_statuses=all_statuses, stly_all_statuses=stly_all_statuses, stly_canary_file=prior_canary, manual_addons_file=manual_addons, manual_count_sales=manual_count_sales)
             st.session_state['marg_weekly_result'] = {'bytes': out, 'base': base,
                 'target': target, 'summary': summary}
             st.session_state['marg_weekly_signature'] = signature
@@ -27833,8 +28114,14 @@ def _render_margaritaville_weekly_tab():
     if result:
         summary = result['summary']
         st.success(f'Week {summary["week"]} through {summary["through"]:%b %d}: '
-                   f'Oaky revenue ${summary["currentRevenue"]:,.2f}' +
+                   f'Total approved revenue ${summary["currentRevenue"]:,.2f}' +
                    (f'; STLY ${summary["stlyRevenue"]:,.2f}.' if summary['stlyRevenue'] is not None else '. STLY not supplied.'))
+        if summary.get('manualEntries'):
+            st.caption(f"Oaky: ${summary['oakyRevenue']:,.2f}; manual additions: ${summary['manualRevenue']:,.2f}.")
+            st.dataframe(pd.DataFrame(summary['manualEntries'])[['row','original','name','date','revenue','count','adjustment']],
+                         use_container_width=True, hide_index=True)
+        if summary.get('manualDuplicates'):
+            st.caption(f"Skipped {summary['manualDuplicates']} exact duplicate manual entry/entries.")
         for label, key in [('Oaky', 'stlyOakyRevenue'), ('Canary', 'stlyCanaryRevenue')]:
             if summary.get(key) is not None:
                 st.caption(f'STLY {label} approved revenue: ${summary[key]:,.2f}')
@@ -27858,7 +28145,7 @@ def _render_margaritaville_weekly_tab():
                     result['base'], live, report_month, slot, week_date,
                     current, prior, messaging=messaging, month_end=slot == 5,
                     all_statuses=all_statuses, stly_all_statuses=stly_all_statuses,
-                    stly_canary_file=prior_canary)
+                    stly_canary_file=prior_canary, manual_addons_file=manual_addons, manual_count_sales=manual_count_sales)
                 if _marg_weekly_drive_version(svc, target['file_id']) != version:
                     raise ValueError('The workbook changed during saving. Rebuild before trying again.')
                 drive_upload(svc, target['file_id'], rebased, target['file_name'])
