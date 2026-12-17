@@ -16364,7 +16364,9 @@ def annual_revenue_setup(service, drive_id=None, execute=False, hotel_id=None, h
 
 
 def render_annual_revenue_setup():
-    with st.expander('2027 folders & ROB / Forecast masters', expanded=True):
+    with st.container(border=True):
+        st.subheader('2027 folders & ROB / Forecast masters')
+        st.caption('Setup version: 27')
         st.caption('Creates missing year/month folders plus M. Ancillary Revenue Files. '
                    'Each hotel gets one ROB and one Forecast master in its 2027 Revenue Reports folder. '
                    'It also adds the blank Goal Sheet and Call Agenda in each ancillary folder. '
@@ -16383,7 +16385,8 @@ def render_annual_revenue_setup():
         selected = st.multiselect('Hotels to prepare',list(options),default=list(options),
             format_func=lambda key:options[key],key='annual_2027_selected_folders_v3')
         overrides = {}
-        with st.expander('Folder selection — resolve ambiguous hotels'):
+        with st.container(border=True):
+            st.subheader('Folder selection — resolve ambiguous hotels')
             st.caption('Automatic selection prefers the folder already containing 2027. '
                        'If more than one matches, select the correct common Revenue Reports '
                        'folder or the existing 2027 year folder here.')
