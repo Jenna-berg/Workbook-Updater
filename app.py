@@ -14006,27 +14006,116 @@ def _annual_choose_sources(service, files, direct_files, target_year=2027, need_
     return selected
 
 
-def annual_revenue_setup(service, drive_id, execute=False):
-    """Idempotently prepare one hotel's 2027 tree and two top-level masters."""
-    items = _annual_list_files(service, corpora='drive', driveId=drive_id,
-        q="trashed=false and (mimeType='application/vnd.google-apps.folder' or "
-          "mimeType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' or "
-          "mimeType='application/vnd.ms-excel.sheet.macroenabled.12' or "
-          "mimeType='application/vnd.ms-excel.sheet.macroEnabled.12')")
-    root = [item for item in items if drive_id in item.get('parents', [])
-            and item.get('mimeType') == _ANNUAL_FOLDER_MIME
-            and re.search(r'revenue reports\s*$', item.get('name',''), re.I)]
-    if len(root) != 1:
-        raise ValueError('Expected one Revenue Reports folder at the Shared Drive root; '
-                         f'found {len(root)}. This hotel was skipped.')
-    revenue = root[0]
-    hotel = re.sub(r'revenue reports\s*$', '', revenue['name'], flags=re.I).strip()
+def _annual_hotel_folder_context(service, hotel_id, hotel_name):
+    """Resolve existing shared hotel folders without reading Shared Drive roots."""
+    ids = (str(hotel_id)[len(MULTI_ID_PREFIX):].split(',')
+           if str(hotel_id).startswith(MULTI_ID_PREFIX) else [hotel_id])
+    infos, failures = {}, []
+    for folder_id in dict.fromkeys(ids):
+        try:
+            info = service.files().get(fileId=folder_id,
+                fields='id,name,mimeType,parents', supportsAllDrives=True).execute()
+            if info.get('mimeType') == _ANNUAL_FOLDER_MIME:
+                infos[info['id']] = info
+        except Exception as exc:
+            failures.append(str(exc))
+    if not infos:
+        raise ValueError('No supplied hotel Revenue Reports folder is readable by the app account.')
+    def is_year(info, year):
+        return bool(re.match(r'^\s*(?:[A-Z]\s*[:.\-]\s*)?'+str(year)+r'\b',
+                             info.get('name',''), re.I))
+    def is_month(info):
+        return bool(re.match(r'^\s*(?:[A-Z]\s*[:.\-]\s*)?'
+            r'(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\s*\d{2,4}',
+            info.get('name',''), re.I))
+    roots = [info for info in infos.values() if not re.search(r'20\d{2}',info['name'])
+             and not is_month(info)]
+    # Remove a child candidate if a known Revenue Reports ancestor is supplied.
+    roots = [info for info in roots if not any(parent in {r['id'] for r in roots}
+                                              for parent in info.get('parents', []))]
+    if len(roots) > 1:
+        raise ValueError('Multiple hotel Revenue Reports roots are visible; choose the correct hotel folder.')
+    revenue = roots[0] if roots else None
+    direct = _annual_children(service,revenue['id']) if revenue else []
+    combined = {info['id']:info for info in list(infos.values())+direct}
+    old = [info for info in combined.values() if is_year(info,2026)]
+    target = [info for info in combined.values() if is_year(info,2027)]
+    if len(old)>1 or len(target)>1:
+        raise ValueError('Multiple matching 2026 or 2027 hotel year folders are visible; setup stopped.')
+    old, year_folder = (old[0] if old else None), (target[0] if target else None)
+    # A shared year folder is sufficient when the 2027 year already exists.
+    # Only creating a new sibling year needs the common Revenue Reports parent.
+    if revenue is None and year_folder is None:
+        parents = {parent for info in infos.values() for parent in info.get('parents', [])}
+        possible = []
+        for parent in parents:
+            try:
+                info = service.files().get(fileId=parent,fields='id,name,mimeType,parents',
+                                           supportsAllDrives=True).execute()
+                if info.get('mimeType')==_ANNUAL_FOLDER_MIME and not is_month(info) and not re.search(r'20\d{2}',info['name']):
+                    possible.append(info)
+            except Exception:
+                continue
+        if len(possible)==1:
+            revenue=possible[0]
+            direct=_annual_children(service,revenue['id'])
+            old=[info for info in direct if is_year(info,2026)]
+            target=[info for info in direct if is_year(info,2027)]
+            if len(old)>1 or len(target)>1:
+                raise ValueError('Multiple matching hotel year folders; setup stopped.')
+            old,year_folder=(old[0] if old else None),(target[0] if target else None)
+        else:
+            raise ValueError('The 2027 year folder is not visible and the common Revenue Reports '
+                'parent is not accessible. Share that parent or the existing 2027 year folder '
+                'with the app service account, then reload hotels.')
+    basis = year_folder or old or revenue
+    hotel = _extract_hotel_name_from_rev_folder(basis['name']) or hotel_name
     if not hotel:
-        raise ValueError('Could not read the hotel name from the Revenue Reports folder.')
-    direct = [item for item in items if revenue['id'] in item.get('parents', [])]
-    year_name = f'2027 REVENUE REPORTS {hotel}'
-    year_folder = _annual_find_named(direct, year_name, True)
-    old = _annual_find_named(direct, f'2026 REVENUE REPORTS {hotel}', True)
+        raise ValueError('Could not determine the hotel name.')
+    items = {info['id']:info for info in list(infos.values())+direct}
+    if year_folder:
+        for item in _annual_children(service,year_folder['id']):
+            items[item['id']]=item
+    # Traverse only this hotel's 2026 source subtree, using accessible parent IDs.
+    pending, visited = ([old['id']] if old else []), set()
+    while pending:
+        folder_id=pending.pop()
+        if folder_id in visited:
+            continue
+        visited.add(folder_id)
+        for item in _annual_children(service,folder_id):
+            items[item['id']]=item
+            if item.get('mimeType')==_ANNUAL_FOLDER_MIME:
+                pending.append(item['id'])
+    return revenue,hotel,direct,old,year_folder,list(items.values())
+
+
+def annual_revenue_setup(service, drive_id=None, execute=False, hotel_id=None, hotel_name=None):
+    """Idempotently prepare one hotel's 2027 tree and two top-level masters."""
+    if hotel_id is not None:
+        revenue,hotel,direct,old,year_folder,items = _annual_hotel_folder_context(
+            service,hotel_id,hotel_name)
+        year_name = year_folder['name'] if year_folder else f'2027 REVENUE REPORTS {hotel}'
+    else:
+        items = _annual_list_files(service, corpora='drive', driveId=drive_id,
+            q="trashed=false and (mimeType='application/vnd.google-apps.folder' or "
+              "mimeType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' or "
+              "mimeType='application/vnd.ms-excel.sheet.macroenabled.12' or "
+              "mimeType='application/vnd.ms-excel.sheet.macroEnabled.12')")
+        root = [item for item in items if drive_id in item.get('parents', [])
+                and item.get('mimeType') == _ANNUAL_FOLDER_MIME
+                and re.search(r'revenue reports\s*$', item.get('name',''), re.I)]
+        if len(root) != 1:
+            raise ValueError('Expected one Revenue Reports folder at the Shared Drive root; '
+                             f'found {len(root)}. This hotel was skipped.')
+        revenue = root[0]
+        hotel = re.sub(r'revenue reports\s*$', '', revenue['name'], flags=re.I).strip()
+        if not hotel:
+            raise ValueError('Could not read the hotel name from the Revenue Reports folder.')
+        direct = [item for item in items if revenue['id'] in item.get('parents', [])]
+        year_name = f'2027 REVENUE REPORTS {hotel}'
+        year_folder = _annual_find_named(direct, year_name, True)
+        old = _annual_find_named(direct, f'2026 REVENUE REPORTS {hotel}', True)
     old_ids = {old['id']} if old else set()
     while True:
         expanded = old_ids | {item['id'] for item in items if item.get('mimeType') == _ANNUAL_FOLDER_MIME
@@ -14051,7 +14140,7 @@ def annual_revenue_setup(service, drive_id, execute=False):
             missing[kind] = True
     selected = _annual_choose_sources(service, sources, direct, need_rob='ROB' in missing,
                                        need_forecast='Forecast' in missing)
-    if execute:
+    if execute and revenue is not None:
         year_folder, made = _annual_ensure_folder(service,revenue['id'],year_name)
     else:
         made = year_folder is None
@@ -14107,36 +14196,30 @@ def render_annual_revenue_setup():
         st.caption('Creates missing year/month folders plus M. Ancillary Revenue Files. '
                    'Each hotel gets one ROB and one Forecast master in its 2027 Revenue Reports folder. '
                    'Existing masters are retained. Source files are never changed.')
-        if st.button('Load Shared Drives', key='annual_2027_load'):
-            service = get_drive_service()
-            options, errors = {}, []
-            for drive_id in ANNUAL_REVENUE_DRIVE_IDS:
-                try:
-                    info = service.drives().get(driveId=drive_id,fields='id,name').execute()
-                    options[drive_id] = info['name']
-                except Exception as exc:
-                    errors.append(f'{drive_id}: {exc}')
-            st.session_state['annual_2027_drives'] = options
-            for error in errors:
-                st.warning(error)
-        options = st.session_state.get('annual_2027_drives',{})
+        if st.button('Load hotel folders', key='annual_2027_load_folders_v2'):
+            if hasattr(get_hotels_from_drive,'clear'):
+                get_hotels_from_drive.clear()
+            hotels = get_hotels_from_drive()
+            st.session_state['annual_2027_hotels_v2'] = {folder_id:name for name,folder_id in hotels if folder_id}
+            st.session_state.pop('annual_2027_results',None)
+        options = st.session_state.get('annual_2027_hotels_v2',{})
         if not options:
-            st.caption('Load the Shared Drives, then choose the hotels to prepare.')
+            st.caption('Load the hotel folders already shared with the app, then choose the hotels to prepare.')
             return
         selected = st.multiselect('Hotels to prepare',list(options),default=list(options),
-            format_func=lambda key:options[key],key='annual_2027_selected')
+            format_func=lambda key:options[key],key='annual_2027_selected_folders_v2')
         preview = st.button('Preview 2027 setup',disabled=not selected,key='annual_2027_preview')
         execute = st.button('Create missing 2027 folders and masters',disabled=not selected,
                             type='primary',key='annual_2027_create')
         if preview or execute:
             service, results = get_drive_service(), []
             progress = st.progress(0)
-            for index,drive_id in enumerate(selected):
+            for index,hotel_id in enumerate(selected):
                 try:
-                    results.extend(annual_revenue_setup(service,drive_id,execute=execute))
+                    results.extend(annual_revenue_setup(service,execute=execute,hotel_id=hotel_id,hotel_name=options[hotel_id]))
                 except Exception as exc:
-                    results.append({'Hotel':options[drive_id],'Item':'Setup','Status':'Skipped / error','Source':str(exc)})
-                progress.progress((index+1)/len(selected),text=options[drive_id])
+                    results.append({'Hotel':options[hotel_id],'Item':'Setup','Status':'Skipped / error','Source':str(exc)})
+                progress.progress((index+1)/len(selected),text=options[hotel_id])
             if execute:
                 # Make newly created folders/masters visible to the other app builders.
                 for reader in (get_hotels_from_drive, _all_visible_folders,
