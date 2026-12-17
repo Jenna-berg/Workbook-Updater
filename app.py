@@ -14103,7 +14103,7 @@ def annual_revenue_setup(service, drive_id, execute=False):
 
 
 def render_annual_revenue_setup():
-    with st.expander('2027 folders & ROB / Forecast masters'):
+    with st.expander('2027 folders & ROB / Forecast masters', expanded=True):
         st.caption('Creates missing year/month folders plus M. Ancillary Revenue Files. '
                    'Each hotel gets one ROB and one Forecast master in its 2027 Revenue Reports folder. '
                    'Existing masters are retained. Source files are never changed.')
@@ -25533,18 +25533,21 @@ def render_strategy_historical_audit(discovered_hotels):
 
 
 if _section == SECTION_REVENUE:
-    tab_weekly, tab_ancillary, tab_ooo = st.tabs(
-        ["Weekly Workbook Update", "Ancillary Revenue", "Monthly OOO Report"])
+    tab_weekly, tab_ancillary, tab_ooo, tab_yearly = st.tabs(
+        ["Weekly Workbook Update", "Ancillary Revenue", "Monthly OOO Report", "Yearly Setup"])
     with _offstage_box:
         tab_pl, tab_projection = st.tabs(["P&L Spreadsheet", "1-Year Projection"])
 else:
     tab_pl, tab_projection = st.tabs(["P&L Spreadsheet", "1-Year Projection"])
     with _offstage_box:
-        tab_weekly, tab_ancillary, tab_ooo = st.tabs(
-            ["Weekly Workbook Update", "Ancillary Revenue", "Monthly OOO Report"])
+        tab_weekly, tab_ancillary, tab_ooo, tab_yearly = st.tabs(
+            ["Weekly Workbook Update", "Ancillary Revenue", "Monthly OOO Report", "Yearly Setup"])
+
+with tab_yearly:
+    st.header("Yearly Setup")
+    render_annual_revenue_setup()
 
 with tab_weekly:
-    render_annual_revenue_setup()
     st.divider()
     # ── Google Drive Update ───────────────────────────────────────────────────────
     col_title, col_month = st.columns([5, 2])
