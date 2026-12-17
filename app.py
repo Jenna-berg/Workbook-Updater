@@ -13831,6 +13831,329 @@ def render_portfolio_next_year_rob_month_setup(
                     st.error(err)
 
 
+# Annual setup uses the same 31 Shared Drives as the former Apps Script.
+ANNUAL_REVENUE_DRIVE_IDS = [
+    '0AI1nXxQI1RC2Uk9PVA','0ALUvctlNVNxYUk9PVA','0AJWvxceWM6b-Uk9PVA',
+    '0AOyYTA59FaZjUk9PVA','0AJvhJSinGUwCUk9PVA','0AEKaQa8XKT8fUk9PVA',
+    '0ANMtOlN0LVllUk9PVA','0AAo06YHyfsX7Uk9PVA','0AJxBdMlv1oxgUk9PVA',
+    '0AMggOBPnvAHNUk9PVA','0AGocOpiRiX64Uk9PVA','0ADBjtHOznuEsUk9PVA',
+    '0AGJ-hnd68TAAUk9PVA','0AJr8E1KY4cD8Uk9PVA','0AOHy9M2UXdlwUk9PVA',
+    '0AAfXL6KjCs3cUk9PVA','0AGHmt2wqqbWdUk9PVA','0AFSgvt1mwZ6WUk9PVA',
+    '0AIaoKlZKOEmZUk9PVA','0AOxwEoUjKgNhUk9PVA','0AECLu8rhmY1qUk9PVA',
+    '0AHszMczrPWvlUk9PVA','0ANeViPvB_ZMRUk9PVA','0AAI5b2efZDq8Uk9PVA',
+    '0AJOjhr1-Ehy3Uk9PVA','0APWW7hAf8mPVUk9PVA','0AAMATfTEuXqlUk9PVA',
+    '0AKsx3TVSyzqDUk9PVA','0AElsJmlHMC7wUk9PVA','0AHaoHnzDLOMXUk9PVA',
+    '0AK2KIx50wSnLUk9PVA',
+]
+_ANNUAL_FOLDER_MIME = 'application/vnd.google-apps.folder'
+_ANNUAL_EXCEL_MIMES = {
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.ms-excel.sheet.macroenabled.12',
+    'application/vnd.ms-excel.sheet.macroEnabled.12',
+}
+
+
+def _annual_name_key(name):
+    value = str(name or '').strip().casefold()
+    value = re.sub(r'^([a-m])\s*[:.\-]\s*', r'\1 ', value)
+    return re.sub(r'\s+', ' ', value)
+
+
+def _annual_list_files(service, **kwargs):
+    files, token = [], None
+    while True:
+        result = service.files().list(
+            **kwargs, pageToken=token, pageSize=1000,
+            fields='nextPageToken,incompleteSearch,files(id,name,mimeType,parents,modifiedTime)',
+            supportsAllDrives=True, includeItemsFromAllDrives=True,
+        ).execute()
+        if result.get('incompleteSearch'):
+            raise ValueError('Drive returned an incomplete listing; setup stopped to avoid duplicate items.')
+        files.extend(result.get('files', []))
+        token = result.get('nextPageToken')
+        if not token:
+            return files
+
+
+def _annual_children(service, parent_id):
+    parent = str(parent_id).replace("'", "\\'")
+    return _annual_list_files(service, q=f"'{parent}' in parents and trashed=false")
+
+
+def _annual_find_named(items, name, folder):
+    matches = [item for item in items
+               if (item.get('mimeType') == _ANNUAL_FOLDER_MIME) == folder
+               and _annual_name_key(item.get('name')) == _annual_name_key(name)]
+    if len(matches) > 1:
+        raise ValueError(f'Multiple existing items match {name}; no duplicate was created.')
+    return matches[0] if matches else None
+
+
+def _annual_ensure_folder(service, parent_id, name):
+    existing = _annual_find_named(_annual_children(service, parent_id), name, True)
+    if existing:
+        return existing, False
+    created = service.files().create(body={'name': name, 'mimeType': _ANNUAL_FOLDER_MIME,
+        'parents': [parent_id]}, fields='id,name,mimeType,parents', supportsAllDrives=True).execute()
+    return created, True
+
+
+def _annual_rob_bytes(raw, name):
+    return openpyxl.load_workbook(io.BytesIO(raw), data_only=False,
+                                  keep_vba=str(name).lower().endswith('.xlsm'))
+
+
+def _annual_rob_year(raw, name):
+    wb = _annual_rob_bytes(raw, name)
+    year = _rob_tracking_year(wb)
+    if year is None:
+        year = _rob_tracking_year(openpyxl.load_workbook(io.BytesIO(raw), data_only=True))
+    if 'wk one' not in wb.sheetnames or not rob_month_blocks(wb['wk one']):
+        raise ValueError('ROB has no recognizable monthly layout.')
+    return year
+
+
+def _annual_roll_rob_master(raw, name, target_year):
+    wb = _annual_rob_bytes(raw, name)
+    source_year = _annual_rob_year(raw, name)
+    if source_year != target_year - 1:
+        raise ValueError(f'Fallback ROB tracks {source_year}; expected {target_year - 1}.')
+    # Preserve financial inputs, formulas, styles and all I/J budget cells.
+    # Only literal as-of/comparison dates in the monthly B:E headers advance.
+    for sheet_name in ROB_SHEETS:
+        if sheet_name not in wb.sheetnames:
+            continue
+        ws = wb[sheet_name]
+        for row in set(_rob_month_header_rows(ws).values()) | {4}:
+            for col in range(2, 6):
+                cell = ws.cell(row, col)
+                value = cell.value
+                if isinstance(value, (datetime.date, datetime.datetime)):
+                    year = value.year + 1
+                    cell.value = value.replace(year=year, day=min(value.day,
+                        calendar.monthrange(year, value.month)[1]))
+    _set_rob_year_headers(wb, target_year)
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def _annual_master_rank(file):
+    name = str(file.get('name', '')).upper()
+    month = re.search(r'(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*2026', name)
+    mi = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'].index(month.group(1))+1 if month else 0
+    return (bool('MASTER' in name and '2027' in name), bool('2027' in name), mi,
+            str(file.get('modifiedTime', '')), str(file.get('id', '')))
+
+
+def _annual_choose_sources(service, files, direct_files, target_year=2027, need_rob=True, need_forecast=True):
+    selected = {}
+    if need_rob:
+        candidates = sorted([f for f in files if f.get('mimeType') in _ANNUAL_EXCEL_MIMES
+                             and re.search(r'\bROB\b', f.get('name',''), re.I)],
+                            key=_annual_master_rank, reverse=True)
+        for file in candidates:
+            try:
+                raw = drive_download(service, file['id'])
+                if _annual_rob_year(raw, file['name']) == target_year:
+                    selected['ROB'] = dict(file, preparation='Copy existing 2027 ROB unchanged')
+                    break
+            except Exception:
+                continue
+        if 'ROB' not in selected:
+            fallback = {f['id']: f for f in files + direct_files
+                        if f.get('mimeType') in _ANNUAL_EXCEL_MIMES
+                        and 'MASTER' in f.get('name','').upper()
+                        and re.search(r'\bROB\b', f.get('name',''), re.I)}
+            for file in sorted(fallback.values(), key=_annual_master_rank, reverse=True):
+                try:
+                    raw = drive_download(service, file['id'])
+                    prepared = _annual_roll_rob_master(raw, file['name'], target_year)
+                    selected['ROB'] = dict(file, preparation='Advance 2026 master year/date headers; preserve budgets',
+                                           prepared_bytes=prepared)
+                    break
+                except Exception:
+                    continue
+    if need_forecast:
+        candidates = {f['id']: f for f in files + direct_files
+                      if f.get('mimeType') in _ANNUAL_EXCEL_MIMES
+                      and 'FORECAST' in f.get('name','').upper()
+                      and any(word in f.get('name','').upper() for word in ('MASTER','BLANK'))
+                      and all(int(year) == target_year - 1 for year in
+                              re.findall(r'(?<!\d)(20\d{2})(?!\d)', f.get('name','')))}
+        for file in sorted(candidates.values(), key=lambda f: ('2026' in f['name'],
+                           str(f.get('modifiedTime','')), f['id']), reverse=True):
+            try:
+                book = _annual_rob_bytes(drive_download(service,file['id']),file['name'])
+                weeks = [book[name] for name in FORECAST_SHEETS if name in book.sheetnames]
+                if not weeks:
+                    continue
+                populated = False
+                for ws in weeks:
+                    labels = locate_forecast_rows(ws)
+                    if not labels:
+                        populated = True
+                        break
+                    for key in ('otb_rooms_row','adr_otb_row','actual_rooms_row','actual_revenue_row'):
+                        if any(isinstance(ws.cell(labels[key],col).value,(int,float))
+                               and ws.cell(labels[key],col).value != 0 for col in range(2,33)):
+                            populated = True
+                if not populated:
+                    selected['Forecast'] = dict(file, preparation='Copy blank Forecast master unchanged')
+                    break
+            except Exception:
+                continue
+    return selected
+
+
+def annual_revenue_setup(service, drive_id, execute=False):
+    """Idempotently prepare one hotel's 2027 tree and two top-level masters."""
+    items = _annual_list_files(service, corpora='drive', driveId=drive_id,
+        q="trashed=false and (mimeType='application/vnd.google-apps.folder' or "
+          "mimeType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' or "
+          "mimeType='application/vnd.ms-excel.sheet.macroenabled.12' or "
+          "mimeType='application/vnd.ms-excel.sheet.macroEnabled.12')")
+    root = [item for item in items if drive_id in item.get('parents', [])
+            and item.get('mimeType') == _ANNUAL_FOLDER_MIME
+            and re.search(r'revenue reports\s*$', item.get('name',''), re.I)]
+    if len(root) != 1:
+        raise ValueError('Expected one Revenue Reports folder at the Shared Drive root; '
+                         f'found {len(root)}. This hotel was skipped.')
+    revenue = root[0]
+    hotel = re.sub(r'revenue reports\s*$', '', revenue['name'], flags=re.I).strip()
+    if not hotel:
+        raise ValueError('Could not read the hotel name from the Revenue Reports folder.')
+    direct = [item for item in items if revenue['id'] in item.get('parents', [])]
+    year_name = f'2027 REVENUE REPORTS {hotel}'
+    year_folder = _annual_find_named(direct, year_name, True)
+    old = _annual_find_named(direct, f'2026 REVENUE REPORTS {hotel}', True)
+    old_ids = {old['id']} if old else set()
+    while True:
+        expanded = old_ids | {item['id'] for item in items if item.get('mimeType') == _ANNUAL_FOLDER_MIME
+                              and old_ids.intersection(item.get('parents', []))}
+        if expanded == old_ids:
+            break
+        old_ids = expanded
+    sources = [item for item in items if old_ids.intersection(item.get('parents', []))]
+    target_files = [item for item in items if year_folder and year_folder['id'] in item.get('parents', [])]
+    rows, missing = [], {}
+    for kind in ('ROB','Forecast'):
+        # Existing correctly named masters also accept the legacy word order.
+        options = [f for f in target_files if f.get('mimeType') in _ANNUAL_EXCEL_MIMES
+                   and re.search(r'\bMASTER\b',f['name'],re.I)
+                   and re.search(r'\b'+kind+r'\b',f['name'],re.I)
+                   and re.search(r'(?<!\d)2027(?!\d)',f['name'])]
+        if len(options) > 1:
+            rows.append({'Hotel':hotel,'Item':kind,'Status':'Needs review: multiple 2027 masters','Source':''})
+        elif options:
+            rows.append({'Hotel':hotel,'Item':options[0]['name'],'Status':'Already exists; retained','Source':''})
+        else:
+            missing[kind] = True
+    selected = _annual_choose_sources(service, sources, direct, need_rob='ROB' in missing,
+                                       need_forecast='Forecast' in missing)
+    if execute:
+        year_folder, made = _annual_ensure_folder(service,revenue['id'],year_name)
+    else:
+        made = year_folder is None
+    rows.insert(0, {'Hotel':hotel,'Item':year_name,'Status':('Created' if execute else 'Will create')
+                    if made else 'Already exists; retained','Source':''})
+    folder_names = [f'{chr(65+i)}: {calendar.month_abbr[i+1].upper()}2027 REVENUE REPORTS {hotel}'
+                    for i in range(12)] + ['M. Ancillary Revenue Files']
+    for name in folder_names:
+        if execute:
+            folder, made = _annual_ensure_folder(service,year_folder['id'],name)
+        else:
+            made = _annual_find_named(target_files,name,True) is None
+        rows.append({'Hotel':hotel,'Item':name,'Status':('Created' if execute else 'Will create')
+                     if made else 'Already exists; retained','Source':''})
+    for kind in missing:
+        source = selected.get(kind)
+        if source is None:
+            rows.append({'Hotel':hotel,'Item':kind+' master','Status':'Source missing; skipped',
+                'Source':('Need a 2027 ROB in 2026 folders or a verified 2026 ROB master'
+                          if kind=='ROB' else 'Need a blank/master Forecast in 2026 folders')})
+            continue
+        ext = '.xlsm' if source['name'].lower().endswith('.xlsm') else '.xlsx'
+        name = f'MASTER 2027 {kind.upper()} {hotel}{ext}'
+        status = 'Will create — '+source['preparation']
+        try:
+            if execute:
+                # Refresh immediately before copying, including legacy name variants.
+                fresh = _annual_children(service,year_folder['id'])
+                existing = [f for f in fresh if f.get('mimeType') in _ANNUAL_EXCEL_MIMES
+                            and re.search(r'\bMASTER\b',f['name'],re.I)
+                            and re.search(r'\b'+kind+r'\b',f['name'],re.I)
+                            and re.search(r'(?<!\d)2027(?!\d)',f['name'])]
+                if existing:
+                    status = 'Already exists; retained'
+                elif source.get('prepared_bytes') is not None:
+                    media = MediaIoBaseUpload(io.BytesIO(source['prepared_bytes']),
+                        mimetype=source['mimeType'], resumable=True)
+                    service.files().create(body={'name':name,'parents':[year_folder['id']],
+                        'mimeType':source['mimeType']}, media_body=media, fields='id,name',
+                        supportsAllDrives=True).execute()
+                    status = 'Created — '+source['preparation']
+                else:
+                    drive_copy_file(service,source['id'],name,year_folder['id'])
+                    status = 'Created — '+source['preparation']
+        except Exception as exc:
+            status = 'Not created: '+str(exc)
+        rows.append({'Hotel':hotel,'Item':name,'Status':status,'Source':source['name']})
+    return rows
+
+
+def render_annual_revenue_setup():
+    with st.expander('2027 folders & ROB / Forecast masters'):
+        st.caption('Creates missing year/month folders plus M. Ancillary Revenue Files. '
+                   'Each hotel gets one ROB and one Forecast master in its 2027 Revenue Reports folder. '
+                   'Existing masters are retained. Source files are never changed.')
+        if st.button('Load Shared Drives', key='annual_2027_load'):
+            service = get_drive_service()
+            options, errors = {}, []
+            for drive_id in ANNUAL_REVENUE_DRIVE_IDS:
+                try:
+                    info = service.drives().get(driveId=drive_id,fields='id,name').execute()
+                    options[drive_id] = info['name']
+                except Exception as exc:
+                    errors.append(f'{drive_id}: {exc}')
+            st.session_state['annual_2027_drives'] = options
+            for error in errors:
+                st.warning(error)
+        options = st.session_state.get('annual_2027_drives',{})
+        if not options:
+            st.caption('Load the Shared Drives, then choose the hotels to prepare.')
+            return
+        selected = st.multiselect('Hotels to prepare',list(options),default=list(options),
+            format_func=lambda key:options[key],key='annual_2027_selected')
+        preview = st.button('Preview 2027 setup',disabled=not selected,key='annual_2027_preview')
+        execute = st.button('Create missing 2027 folders and masters',disabled=not selected,
+                            type='primary',key='annual_2027_create')
+        if preview or execute:
+            service, results = get_drive_service(), []
+            progress = st.progress(0)
+            for index,drive_id in enumerate(selected):
+                try:
+                    results.extend(annual_revenue_setup(service,drive_id,execute=execute))
+                except Exception as exc:
+                    results.append({'Hotel':options[drive_id],'Item':'Setup','Status':'Skipped / error','Source':str(exc)})
+                progress.progress((index+1)/len(selected),text=options[drive_id])
+            if execute:
+                # Make newly created folders/masters visible to the other app builders.
+                for reader in (get_hotels_from_drive, _all_visible_folders,
+                               _drive_folder_children_cached, _drive_excel_children_cached):
+                    if hasattr(reader, 'clear'):
+                        reader.clear()
+                for key in list(st.session_state):
+                    if key in ('_drive_excel_children_cache_v1','_drive_workbook_resolution_cache') or 'visible_excel_index' in key:
+                        st.session_state.pop(key, None)
+            st.session_state['annual_2027_results'] = results
+        results = st.session_state.get('annual_2027_results')
+        if results:
+            st.dataframe(results,use_container_width=True,hide_index=True)
+            st.download_button('Download setup log',pd.DataFrame(results).to_csv(index=False),
+                file_name='2027_revenue_setup_log.csv',mime='text/csv',key='annual_2027_log')
+
+
 def find_forecast_master(service, hotel_id: str):
     """Search the hotel's own Drive tree for the Forecast master file (.xlsx or .xlsm)."""
     scope_ids = _hotel_search_scope_ids(service, hotel_id)
@@ -25221,6 +25544,7 @@ else:
             ["Weekly Workbook Update", "Ancillary Revenue", "Monthly OOO Report"])
 
 with tab_weekly:
+    render_annual_revenue_setup()
     st.divider()
     # ── Google Drive Update ───────────────────────────────────────────────────────
     col_title, col_month = st.columns([5, 2])
