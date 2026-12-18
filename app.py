@@ -19533,11 +19533,447 @@ def ancillary_render_report(
     wb.save(out)
     return out.getvalue()
 
+# February 2027 switches historical inputs to the completed prior-year report.
+def _ar_report_history_enabled(month):
+    return (month.year,month.month) >= (2027,2)
+
+
+def _ar_history_metric(label):
+    name=_ar_norm(label)
+    if 'requested' in name:return 'requested'
+    if 'denied' in name or 'rejected' in name:return 'denied'
+    if 'expired' in name:return 'expired'
+    if 'average' in name or name in ('avg','adr'):return 'average'
+    if 'approved' in name and not any(word in name for word in ('count','number','quantity')):return 'approved'
+    if any(word in name for word in ('count','quantity')) or name in ('total number','number','units'):return 'count'
+    if 'revenue' in name:return 'revenue'
+    return None
+
+
+def _ar_history_cell(ws,cached,row,col,_seen=None):
+    value=cached.cell(row,col).value
+    if value is not None and not is_formula(value):return value
+    raw=ws.cell(row,col).value
+    if not is_formula(raw):return raw
+    seen=set(_seen or ())
+    if (row,col) in seen or len(seen)>80:return None
+    seen.add((row,col))
+    match=re.fullmatch(r'=\+?(SUM|AVERAGE)\(\$?([A-Z]+)\$?(\d+):\$?\2\$?(\d+)\)',raw,re.I)
+    if match:
+        column=openpyxl.utils.column_index_from_string(match.group(2))
+        numbers=[_ar_num(_ar_history_cell(ws,cached,r,column,seen)) for r in range(int(match.group(3)),int(match.group(4))+1)]
+        numbers=[n for n in numbers if n is not None]
+        return (sum(numbers)/len(numbers) if match.group(1).upper()=='AVERAGE' else sum(numbers)) if numbers else None
+    expression=raw[1:].strip()
+    fallback=re.fullmatch(r'IFERROR\((.*),\s*(?:0|""|0\.0)\)',expression,re.I)
+    if fallback:expression=fallback.group(1)
+    def reference(match):
+        c=openpyxl.utils.column_index_from_string(match.group(1));r=int(match.group(2))
+        number=_ar_num(_ar_history_cell(ws,cached,r,c,seen))
+        return str(number) if number is not None else 'MISSING'
+    expression=re.sub(r'\$?([A-Z]{1,3})\$?(\d+)',reference,expression,flags=re.I)
+    return _numeric_formula_value('='+expression)
+
+
+def _ar_history_table(ws,cached,start=1,stop=None,metric_columns=None):
+    for row in range(start,min(stop or ws.max_row,ws.max_row,600)+1):
+        for nc in range(1,min(ws.max_column,5)+1):
+            label=_ar_norm(ws.cell(row,nc).value)
+            if label not in ('name','upsell name','upsell deal','add on','add on name','category','category name'):
+                continue
+            metrics={col:_ar_history_metric(ws.cell(row,col).value)
+                     for col in (metric_columns or range(nc+1,min(ws.max_column,nc+4)+1))}
+            metrics={col:metric for col,metric in metrics.items() if metric}
+            if len(metrics)<2 or not {'revenue','approved'}.intersection(metrics.values()):continue
+            if len(set(metrics.values()))!=len(metrics):
+                raise ValueError('Weekly report requires an explicit snapshot selection.')
+            records=[];total_row=None
+            for r in range(row+1,min(ws.max_row,600)+1):
+                name=ws.cell(r,nc).value
+                if _ar_norm(name) in ('totals','total','grand total'):
+                    total_row=r;break
+                if _ar_norm(name) in ('stly','variance'):break
+                if not isinstance(name,str) or not name.strip():continue
+                values={metric:_ar_num(_ar_history_cell(ws,cached,r,col)) for col,metric in metrics.items()}
+                if values.get('average') is None and values.get('count') not in (None,0):
+                    revenue=values.get('revenue',values.get('approved'))
+                    if revenue is not None:values['average']=revenue/values['count']
+                fill=ws.cell(r,nc).fill.fgColor
+                source_hint='LOBBY' if fill.type=='rgb' and str(fill.rgb).upper().endswith('3C78D8') else 'NOR1'
+                records.append({'name':name.strip(),**values,'_row':r,'_source_hint':source_hint})
+            if total_row is None:continue
+            totals={metric:_ar_num(_ar_history_cell(ws,cached,total_row,col)) for col,metric in metrics.items()}
+            for metric in metrics.values():
+                if totals[metric] is None:
+                    values=[record.get(metric) for record in records]
+                    if values and all(value is not None for value in values):
+                        totals[metric]=sum(values)/len(values) if metric=='average' else sum(values)
+            return {'header_row':row,'name_col':nc,'metrics':metrics,'rows':records,'total_row':total_row,
+                    'totals':totals,'formats':{col:ws.cell(row+1,col).number_format for col in metrics},
+                    'headers':{col:ws.cell(row,col).value for col in [nc]+list(metrics)}}
+    raise ValueError('Could not find an ancillary table by its metric headers.')
+
+
+def _ar_history_read(raw,source_month,source_name='',week_date=None,month_end=False,full_month=False):
+    wb=openpyxl.load_workbook(io.BytesIO(raw),data_only=False)
+    values=openpyxl.load_workbook(io.BytesIO(raw),data_only=True)
+    abbr=source_month.strftime('%b').upper();full=source_month.strftime('%B').upper()
+    candidates=[name for name in wb.sheetnames if name.upper()==abbr]
+    candidates += [name for name in wb.sheetnames if name not in candidates and
+                   re.search(r'\b('+abbr+'|'+full+r')\b',name.upper())]
+    if not candidates:
+        candidates=[name for name in wb.sheetnames if name.lower()=='report'
+                    and full.lower() in ' '.join(str(wb[name].cell(r,1).value or '') for r in range(1,4)).lower()]
+    errors=[]
+    for name in candidates:
+        ws,cached=wb[name],values[name]
+        declared=_ar_num(_ar_history_cell(ws,cached,2,1))
+        if declared is not None and declared!=source_month.year:
+            errors.append(f'{name} declares {declared}, expected {source_month.year}');continue
+        try:
+            metric_columns=None;snapshot=None
+            # Repeated headers identify side-by-side MTD snapshots. Select by
+            # the dates/Month End labels, never assume week numbers are equivalent.
+            header=next((r for r in range(2,min(ws.max_row,600)+1)
+                         if _ar_norm(ws.cell(r,1).value) in ('name','upsell name','upsell deal')),None)
+            if header:
+                cols=[]
+                for c in range(2,min(ws.max_column,23)+1):
+                    metric=_ar_history_metric(ws.cell(header,c).value)
+                    if metric:cols.append(c)
+                    elif cols:break
+                kinds=[_ar_history_metric(ws.cell(header,c).value) for c in cols]
+                repeated=len(kinds)!=len(set(kinds))
+                if repeated:
+                    blocks=[]
+                    for c in cols:
+                        title=ws.cell(header-1,c).value
+                        if title is None:continue
+                        text=str(title).lower()
+                        if not re.search(r'\b(wk|week|month end)\b',text):continue
+                        end=next((cc for cc in range(c+1,min(ws.max_column,23)+1)
+                                  if ws.cell(header-1,cc).value is not None),min(ws.max_column+1,22))
+                        block=[cc for cc in cols if c<=cc<end]
+                        if block:blocks.append((text,block))
+                    for title,block in blocks:
+                        end_label='month end' in title
+                        match=re.search(r'(\d{1,2})/(\d{1,2})',title)
+                        if (month_end or week_date is None or full_month) and end_label:
+                            metric_columns=block;snapshot='month_end';break
+                        if week_date is not None and not month_end and not full_month and match and (int(match.group(1)),int(match.group(2)))==(week_date.month,week_date.day):
+                            metric_columns=block;snapshot=f'{source_month.year}-{week_date.month:02d}-{week_date.day:02d}';break
+                    if metric_columns is None:raise ValueError('No matching prior-year snapshot date/Month End is available.')
+                elif week_date is not None and not month_end and not full_month:
+                    raise ValueError('Only a full monthly report is available; no matching weekly snapshot.')
+            table=_ar_history_table(ws,cached,metric_columns=metric_columns)
+            if not table['rows'] and all(value is None for value in table['totals'].values()):
+                raise ValueError('Prior report month has no reported data.')
+            # Keep headers in the conventional A:E positions when copying a
+            # selected weekly block out of a wider historical tracker.
+            if metric_columns is not None:
+                old=dict(table['metrics']);table['metrics']={i+2:m for i,m in enumerate(old.values())}
+                table['headers']={1:table['headers'][table['name_col']],**{i+2:table['headers'][c] for i,c in enumerate(old)}}
+                table['formats']={i+2:table['formats'][c] for i,c in enumerate(old)}
+                table['name_col']=1
+            itemized=[]
+            for yr in range(table['total_row']+1,min(ws.max_row,600)+1):
+                if _ar_num(ws.cell(yr,1).value)!=source_month.year:continue
+                if 'itemized' not in _ar_norm(ws.cell(yr+1,1).value):continue
+                item_cols=metric_columns or [2,3,4]
+                item_metrics={c:_ar_history_metric(ws.cell(yr+1,c).value) for c in item_cols}
+                for rr in range(yr+2,min(yr+40,ws.max_row)+1):
+                    label=ws.cell(rr,1).value
+                    if _ar_num(label) is not None:break
+                    if not isinstance(label,str) or not label.strip() or _ar_norm(label) in ('totals','total'):continue
+                    itemized.append({'name':label,**{m:_ar_num(_ar_history_cell(ws,cached,rr,c)) for c,m in item_metrics.items() if m}})
+                break
+            return dict(table,itemizedRows=itemized,raw=raw,sheet=name,source_name=source_name,year=source_month.year,snapshot=snapshot,
+                        weekly_columns=metric_columns)
+        except ValueError as exc:errors.append(str(exc))
+    raise ValueError(f'No completed {source_month:%B %Y} ancillary report tab in {source_name}. '+ '; '.join(errors))
+
+
+@st.cache_data(ttl=300,show_spinner=False,max_entries=12)
+def _ar_history_download(file_id,revision):
+    return drive_download(get_drive_service(),file_id)
+
+
+def _ar_history_load(property_name,report_month,week_date=None,month_end=False,full_month=False):
+    """Read only this hotel's previous-year ancillary workbooks, not raw exports."""
+    prior=report_month.replace(year=report_month.year-1)
+    norm=_ar_norm(property_name)
+    profile_key=ANCILLARY_PROPERTY_ALIASES.get(norm,norm)
+    norm=_ar_norm(ANCILLARY_DRIVE_HOTEL_MAP.get(profile_key,property_name))
+    matches=[(len(_ar_norm(name)),name,folder_id) for name,folder_id in get_hotels_from_drive()
+             if folder_id and (_ar_norm(name) in norm or norm in _ar_norm(name))]
+    if not matches:
+        aliases=ANCILLARY_PROPERTY_ALIASES.get(norm,norm)
+        matches=[(len(_ar_norm(name)),name,folder_id) for name,folder_id in get_hotels_from_drive()
+                 if folder_id and (_ar_norm(name) in aliases or aliases in _ar_norm(name))]
+    if not matches:raise ValueError(f'No app-visible hotel folders found for {property_name}.')
+    best=max(score for score,_,_ in matches)
+    choices=[(name,folder_id) for score,name,folder_id in matches if score==best]
+    if len(choices)!=1:raise ValueError(f'Multiple hotel matches for {property_name}; historical report was not guessed.')
+    _,hotel_id=choices[0];service=get_drive_service()
+    infos=_annual_folder_choices(service,hotel_id)
+    seeds=[(info['id'],prior.year,False,0) for info in infos.values() if _annual_is_year_folder(info,prior.year)]
+    if not seeds:
+        seeds=[(info['id'],None,'ANCILLARY' in info['name'].upper(),0) for info in infos.values()
+               if not re.search(r'20\d{2}',info['name']) and not _annual_is_month_folder(info)]
+    queue=list(seeds);seen=set();files={}
+    while queue:
+        parent,year,in_ancillary,depth=queue.pop(0)
+        if parent in seen or depth>5:continue
+        seen.add(parent)
+        try:children=_annual_children(service,parent)
+        except Exception:continue
+        for item in children:
+            name=str(item.get('name',''));upper=name.upper()
+            if item.get('mimeType')==_ANNUAL_FOLDER_MIME:
+                years=re.findall(r'(?<!\d)(20\d{2})(?!\d)',name)
+                if years and prior.year not in [int(y) for y in years]:continue
+                if _annual_is_month_folder(item) and prior.strftime('%b').upper() not in upper:continue
+                queue.append((item['id'],prior.year if str(prior.year) in years else year,
+                              in_ancillary or 'ANCILLARY' in upper,depth+1))
+            elif item.get('mimeType') in _ANNUAL_EXCEL_MIMES|{'application/vnd.google-apps.spreadsheet'}:
+                if any(word in upper for word in ('MASTER','AGENDA','GOAL','FORECAST','STRATEGY')):continue
+                if not any(word in upper for word in ('REPORT','CANARY','SNT','OAKY','ANCILLARY','NOR1')):continue
+                years=[int(y) for y in re.findall(r'(?<!\d)(20\d{2})(?!\d)',name)]
+                if years and prior.year not in years:continue
+                if year!=prior.year and prior.year not in years:continue
+                files[item['id']]=dict(item,_ancillary=in_ancillary)
+    errors=[]
+    for file in sorted(files.values(),key=lambda f:(f['_ancillary'],str(f.get('modifiedTime',''))),reverse=True):
+        try:
+            revision=file.get('modifiedTime')
+            raw=_ar_history_download(file['id'],revision) if revision else drive_download(service,file['id'])
+            return _ar_history_read(raw,prior,file['name'],week_date=week_date,month_end=month_end,full_month=full_month)
+        except Exception as exc:errors.append(f"{file['name']}: {exc}")
+    raise ValueError(f'Could not read the completed {prior:%B %Y} report for {property_name}. '+
+                     ('; '.join(errors[:3]) if errors else 'Check prior-year ancillary folder sharing and report name.'))
+
+
+def _ar_history_adapter(history,kind='snt'):
+    fields=set(history['metrics'].values());snt={'count','revenue','average'}<=fields
+    rows=[]
+    for original in history['rows']:
+        revenue=original.get('revenue',original.get('approved'))
+        row=dict(original,revenue=revenue,approved=original.get('approved',revenue),
+                 requested=original.get('requested',revenue),denied=original.get('denied'),
+                 expired=original.get('expired'),count=original.get('count'),average=original.get('average'),
+                 source=original.get('_source_hint','NOR1'),reporting_type='historical_report')
+        rows.append(row)
+    totals=dict(history['totals']);revenue=totals.get('revenue',totals.get('approved'))
+    totals.update(revenue=revenue,approved=totals.get('approved',revenue),requested=totals.get('requested',revenue),
+                  denied=totals.get('denied'),expired=totals.get('expired'),count=totals.get('count'))
+    if kind=='hilton':
+        # Legacy table creation expects numbers; the header-based transfer below
+        # restores unavailable metrics to blanks before the workbook is returned.
+        return {'rows':[dict(row,count=row['count'] or 0,revenue=row['revenue'] or 0) for row in rows],
+                'inn_codes':[],'self_parking':None}
+    return {'rows':rows,'byItem':{_ar_norm(row['name']):row for row in rows},'totals':totals,
+            'itemizedRows':history.get('itemizedRows',[]),'sourceType':'SNT' if snt else 'CANARY','history':history}
+
+
+def _ar_history_copy_side_tables(target,history,report_month):
+    wb=openpyxl.load_workbook(io.BytesIO(history['raw']),data_only=False)
+    cv=openpyxl.load_workbook(io.BytesIO(history['raw']),data_only=True)
+    source=wb[history['sheet']];cached=cv[history['sheet']]
+    def label_kind(label):
+        n=_ar_norm(label)
+        if n=='total messages':return 'total'
+        if n in ('guest messages','number of messages guest sent','of messages guest sent'):return 'guest'
+        if n in ('hotel messages','number of messages hotel sent','of messages hotel sent'):return 'hotel'
+        if 'guests' in n and 'sent a message' in n:return 'guestpct'
+        if n=='response rate':return 'response'
+        if 'median' in n and ('respond' in n or 'response' in n):return 'median'
+        if 'minutes to respond' in n or 'average response' in n:return 'minutes'
+        if n=='engagement rate':return 'engagement'
+        return None
+    def message_cells(ws,year,prior=False):
+        found={};max_row=min(ws.max_row,400);max_col=min(ws.max_column,40)
+        for row in range(1,max_row+1):
+            for col in range(6,max_col+1):
+                kind=label_kind(ws.cell(row,col).value)
+                if kind is None:continue
+                for hr in range(row-1,max(0,row-14),-1):
+                    options=[]
+                    for c in range(col+1,min(col+4,max_col)+1):
+                        title=str(ws.cell(hr,c).value or '')
+                        if prior and ('stly' in title.lower() or 'last year' in title.lower()):options.append(c)
+                        elif not prior and 'stly' not in title.lower() and (str(year) in title or
+                              (ws.cell(hr,c+1).value and 'stly' in str(ws.cell(hr,c+1).value).lower())):options.append(c)
+                    if len(options)==1:
+                        found[kind]=(row,options[0]);break
+        return found
+    previous=message_cells(source,history['year']);dest=message_cells(target,report_month.year,True)
+    for kind,(row,col) in dest.items():
+        value=_ar_history_cell(source,cached,*previous[kind]) if kind in previous else None
+        target.cell(row,col).value=value
+        # Locate the variance header beside the STLY column, preserving formulas.
+        for header_row in range(row-1,max(0,row-14),-1):
+            if _ar_norm(target.cell(header_row,col+1).value) in ('yoy','variance'):
+                current=target.cell(row,col-1).coordinate;prior_cell=target.cell(row,col).coordinate
+                target.cell(row,col+1).value=f'=IF(OR({current}="",{prior_cell}=""),"",{current}-{prior_cell})'
+                break
+    def front_desk(ws):
+        max_row=min(ws.max_row,300);max_col=min(ws.max_column,40)
+        for row in range(1,max_row+1):
+            for col in range(1,max_col):
+                if _ar_norm(ws.cell(row,col).value)=='year' and 'front desk' in _ar_norm(ws.cell(row,col+1).value):
+                    return row,col,col+1
+        return None
+    previous,dest=front_desk(source),front_desk(target)
+    if dest:
+        prior_values={}
+        if previous:
+            row,yc,vc=previous
+            for r in range(row+1,min(row+15,source.max_row)+1):
+                year=_ar_num(_ar_history_cell(source,cached,r,yc))
+                if year is not None and 2000<=year<=2100:
+                    prior_values[int(year)]=_ar_history_cell(source,cached,r,vc)
+        row,yc,vc=dest
+        for r in range(row+1,min(row+15,target.max_row)+1):
+            year=_ar_num(target.cell(r,yc).value)
+            if year is not None and 2000<=year<=2100:
+                if year<report_month.year:
+                    target.cell(r,vc).value=prior_values.get(int(year))
+
+
+def _ar_history_apply(target,history,report_month,property_name=''):
+    """Preserve report styling while transferring prior headers/values and comparisons."""
+    current=_ar_history_table(target,target)
+    def section(title):
+        return next(r for r in range(current['total_row']+1,min(target.max_row,600)+1)
+                    if _ar_norm(target.cell(r,1).value)==title)
+    stly_title=section('stly');variance_title=section('variance')
+    stly=_ar_history_table(target,target,stly_title+1,variance_title-1)
+    if len(history['rows'])>stly['total_row']-stly['header_row']-1:
+        raise ValueError('Historical table size does not match the generated STLY section; no report was saved.')
+    # Use the original historical metric columns and names, not today's PMS schema.
+    for merged in list(target.merged_cells.ranges):
+        if merged.min_col<=5 and merged.max_col<=5 and stly['header_row']<=merged.min_row<=stly['total_row']:
+            target.unmerge_cells(str(merged))
+    for row in range(stly['header_row'],stly['total_row']+1):
+        for col in range(1,6):target.cell(row,col).value=None
+    for col,label in history['headers'].items():target.cell(stly['header_row'],col).value=label
+    for offset,record in enumerate(history['rows'],stly['header_row']+1):
+        target.cell(offset,history['name_col']).value=record['name']
+        if record.get('_source_hint')=='LOBBY':
+            target.cell(offset,history['name_col']).fill=PatternFill('solid',fgColor='3C78D8')
+        for col,metric in history['metrics'].items():target.cell(offset,col).value=record.get(metric)
+    target.cell(stly['total_row'],history['name_col']).value='TOTALS'
+    for col,metric in history['metrics'].items():target.cell(stly['total_row'],col).value=history['totals'].get(metric)
+    if min(history['metrics'])>history['name_col']+1:
+        for row in range(stly['header_row'],stly['total_row']+1):
+            target.merge_cells(start_row=row,start_column=history['name_col'],end_row=row,end_column=min(history['metrics'])-1)
+    same=set(current['metrics'].values())==set(history['metrics'].values())
+    header=variance_title+1;first=header+1
+    total=next(r for r in range(first,min(target.max_row,600)+1) if _ar_norm(target.cell(r,1).value) in ('total','totals'))
+    names=[str(target.cell(r,1).value or '') for r in range(first,total)]
+    for merged in list(target.merged_cells.ranges):
+        if merged.min_col<=5 and merged.max_col<=5 and header<=merged.min_row<=total:target.unmerge_cells(str(merged))
+    for row in range(header,total+1):
+        for col in range(1,6):target.cell(row,col).value=None
+    metrics=current['metrics'] if same else {2:'revenue'}
+    target.cell(header,1).value='Name'
+    for col,metric in metrics.items():
+        target.cell(header,col).value=current['headers'][col] if same else 'Total Revenue'
+    current_map={}
+    previous_map={}
+    for record in current['rows']:current_map.setdefault(_ar_norm(record['name']),[]).append(record)
+    for i,record in enumerate(history['rows']):previous_map.setdefault(_ar_norm(record['name']),[]).append(dict(record,_target_row=stly['header_row']+1+i))
+    aliases=ancillary_alias_map(_ar_norm(property_name))
+    def value(record,metric):
+        return record.get('revenue',record.get('approved')) if metric=='revenue' else record.get(metric)
+    used_cur=set();used_prev=set()
+    def references(records,metric,table,previous=False):
+        source_metric=metric if metric in table['metrics'].values() else 'approved' if metric=='revenue' else metric
+        column=next((c for c,m in table['metrics'].items() if m==source_metric),None)
+        if column is None:return None
+        if any(value(record,metric) is None for record in records):return None
+        cells=[f'{get_column_letter(column)}{record["_target_row" if previous else "_row"]}' for record in records]
+        return '+'.join(cells) if cells else '0'
+    for row,name in zip(range(first,total),names):
+        target.cell(row,1).value=name
+        key=_ar_norm(name)
+        cur=[r for r in current_map.get(key,[]) if r['_row'] not in used_cur][:1]
+        candidates=aliases.get(key,[name]);prev=[]
+        for candidate in candidates:
+            options=[r for r in previous_map.get(_ar_norm(candidate),[]) if r['_target_row'] not in used_prev]
+            prev.extend(options[:1] if len(candidates)==1 else options)
+        used_cur.update(r['_row'] for r in cur);used_prev.update(r['_target_row'] for r in prev)
+        for col,metric in metrics.items():
+            left=references(cur,metric,current)
+            right=references(prev,metric,history,True)
+            target.cell(row,col).value=f'=({left})-({right})' if left is not None and right is not None else None
+    target.cell(total,1).value='TOTALS'
+    for col,metric in metrics.items():
+        cm=metric if metric in current['metrics'].values() else 'approved'
+        pm=metric if metric in history['metrics'].values() else 'approved'
+        cc=next((c for c,m in current['metrics'].items() if m==cm),None)
+        pc=next((c for c,m in history['metrics'].items() if m==pm),None)
+        if cc and pc:
+            a=f'{get_column_letter(cc)}{current["total_row"]}';b=f'{get_column_letter(pc)}{stly["total_row"]}'
+            target.cell(total,col).value=f'=IF(OR({a}="",{b}=""),"",{a}-{b})'
+    # Use the existing metric styles/number formats even when a former
+    # status table is now compared with a count/revenue/average table.
+    for table,cols,first_row,last_row in [(history,history['metrics'],stly['header_row'],stly['total_row']),(current,metrics,header,total)]:
+        for col,metric in cols.items():
+            style_col=next((c for c,m in current['metrics'].items() if m==metric or (metric=='revenue' and m=='approved')),None)
+            if style_col is None:style_col=next(c for c,m in current['metrics'].items() if m in ('revenue','approved'))
+            fmt=table.get('formats',{}).get(col) if table is history else current.get('formats',{}).get(style_col)
+            for row in range(first_row+1,last_row+1):
+                if row<last_row:target.cell(row,col)._style=copy(target.cell(current['header_row']+1,style_col)._style)
+                if fmt is not None:target.cell(row,col).number_format=fmt
+    if not same:
+        for row in range(header,total+1):target.merge_cells(start_row=row,start_column=2,end_row=row,end_column=5)
+    elif min(metrics)>2:
+        for row in range(header,total+1):target.merge_cells(start_row=row,start_column=1,end_row=row,end_column=min(metrics)-1)
+    from openpyxl.formatting.rule import CellIsRule
+    for col in metrics:
+        letter=get_column_letter(col);rng=f'{letter}{first}:{letter}{total}'
+        target.conditional_formatting.add(rng,CellIsRule(operator='greaterThan',formula=['0'],fill=PatternFill('solid',fgColor='FFB6D7A8')))
+        target.conditional_formatting.add(rng,CellIsRule(operator='lessThan',formula=['0'],fill=PatternFill('solid',fgColor='FFEA9999')))
+    _ar_history_copy_side_tables(target,history,report_month)
+    return same
+
+
+def _ar_history_patch_bytes(raw,sheet,history,month,property_name):
+    wb=openpyxl.load_workbook(io.BytesIO(raw),data_only=False)
+    _ar_history_apply(wb[sheet],history,month,property_name)
+    output=io.BytesIO();wb.save(output);return output.getvalue()
+
+
+def _ar_weekly_report_history(property_name,report_month,week_date,month_end,full_month=False):
+    try:
+        return _ar_history_load(property_name,report_month,week_date=week_date,
+                                month_end=month_end,full_month=full_month),None
+    except ValueError as exc:
+        return None,str(exc)
+
+
+def _ar_history_message_values(history):
+    """Use the same header-driven messaging transfer for weekly state metadata."""
+    probe=openpyxl.Workbook().active
+    probe.cell(1,6,'Canary');probe.cell(1,7,str(history['year']+1));probe.cell(1,8,'STLY')
+    labels=[('Total Messages','msgTotal'),('Guest Messages','msgGuest'),('Hotel Messages','msgHotel'),
+            ('% Guests That Sent a Message','msgGuestPct'),('Response Rate','responseRate'),
+            ('Average minutes to respond','avgResponse'),('Median minutes to respond','medianResponse'),
+            ('Engagement Rate','engagementRate')]
+    for row,(label,key) in enumerate(labels,2):probe.cell(row,6,label)
+    _ar_history_copy_side_tables(probe,history,datetime.date(history['year']+1,1,1))
+    return {key+'STLY':probe.cell(row,8).value for row,(_,key) in enumerate(labels,2)}
+
+
 def ancillary_build_monthly_report(template_bytes, property_name, report_month, addon_file, upsell_file, stly_addon_file=None, stly_upsell_file=None, canary_history_file=None, staff_file=None, journal_values=None, stly_journal_values=None, messaging=None, engagement=None):
     profile,key=ancillary_profile(property_name); journal_values=journal_values or []; stly_journal_values=stly_journal_values or []; messaging=messaging or {}; engagement=engagement or []
     addon=ancillary_parse_addon(_ar_file_rows(addon_file),key); upgrades=ancillary_parse_upsell(_ar_file_rows(upsell_file))
     stly_month=datetime.datetime(report_month.year-1, report_month.month, 1)
-    if profile.get('stlySource')=='SNT':
+    history=_ar_history_load(property_name,report_month) if _ar_report_history_enabled(report_month) else None
+    if history is not None:
+        stly=_ar_history_adapter(history)
+    elif profile.get('stlySource')=='SNT':
         if not stly_addon_file or not stly_upsell_file: raise ValueError('This property uses SNT for STLY and needs prior-year Add On Production + Upsell files.')
         stly=ancillary_parse_snt_history(_ar_file_rows(stly_addon_file),_ar_file_rows(stly_upsell_file),key)
         if profile.get('stlyJournal'):
@@ -19547,7 +19983,8 @@ def ancillary_build_monthly_report(template_bytes, property_name, report_month, 
     else:
         if not canary_history_file: raise ValueError('This property uses Canary for STLY and needs the historical Canary upsell export.')
         stly=ancillary_parse_canary_history(_ar_file_rows(canary_history_file),stly_month)
-    stly=ancillary_property_corrections(stly,key)
+    if history is None:
+        stly=ancillary_property_corrections(stly,key)
     journal_agg={}
     for i,j in enumerate(profile.get('journal',[])):
         v=journal_values[i] if i<len(journal_values) else None
@@ -19558,7 +19995,9 @@ def ancillary_build_monthly_report(template_bytes, property_name, report_month, 
     main=journal_rows+main+upgrades['byRoomType']; main=sorted(main,key=lambda x:(-(_ar_num(x.get('revenue')) or 0), str(x['name']).lower()))
     variance=ancillary_variance(main,stly['byItem'],key); staff=ancillary_parse_staff(_ar_file_rows(staff_file)) if staff_file else []
     output=ancillary_render_report(template_bytes,property_name,key,report_month,main,addon['operational'],addon['itemized'],upgrades,stly,variance,staff,messaging,engagement)
-    return output, {'mainRows':main,'stly':stly,'variance':variance,'operational':addon['operational'],'itemized':addon['itemized'],'upgrades':upgrades,'staff':staff}
+    if history is not None:
+        output=_ar_history_patch_bytes(output,'Report',history,report_month,property_name)
+    return output, {'historicalSource':history['source_name'] if history else None,'mainRows':main,'stly':stly,'variance':variance,'operational':addon['operational'],'itemized':addon['itemized'],'upgrades':upgrades,'staff':staff}
 
 
 
@@ -20419,7 +20858,8 @@ def ancillary_status_build_multi_month_report(
     """Build several Canary-status ancillary months in one workbook."""
     if not report_months:
         raise ValueError("Select at least one month to build.")
-    if current_canary_file is None or stly_canary_file is None:
+    legacy_history=any(not _ar_report_history_enabled(m) for m in report_months)
+    if current_canary_file is None or (legacy_history and stly_canary_file is None):
         raise ValueError("Current-year and STLY Canary exports are both required.")
 
     messaging_by_month = messaging_by_month or {}
@@ -20427,9 +20867,9 @@ def ancillary_status_build_multi_month_report(
     staff_messages_by_month = staff_messages_by_month or {}
 
     current_canary_months = set(ancillary_canary_status_months(current_canary_file))
-    stly_canary_months = set(ancillary_canary_status_months(stly_canary_file))
+    stly_canary_months = set(ancillary_canary_status_months(stly_canary_file)) if legacy_history else set()
     current_oaky_months = set(ancillary_oaky_status_months(current_oaky_file)) if current_oaky_file else set()
-    stly_oaky_months = set(ancillary_oaky_status_months(stly_oaky_file)) if stly_oaky_file else set()
+    stly_oaky_months = set(ancillary_oaky_status_months(stly_oaky_file)) if legacy_history and stly_oaky_file else set()
 
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
@@ -20453,7 +20893,8 @@ def ancillary_status_build_multi_month_report(
                     f"Current Canary export has no rows for {report_month.strftime('%B %Y')} "
                     "and that month falls outside the date span covered by the upload."
                 )
-        if stly_key not in stly_canary_months:
+        history=_ar_history_load(property_name,report_month) if _ar_report_history_enabled(report_month) else None
+        if history is None and stly_key not in stly_canary_months:
             if ancillary_canary_missing_month_is_zero(stly_canary_months, stly_key):
                 warnings.append(
                     f"STLY Canary export has no rows for {stly_month.strftime('%B %Y')}; "
@@ -20466,7 +20907,7 @@ def ancillary_status_build_multi_month_report(
                 )
 
         current_canary = ancillary_parse_canary_status(current_canary_file, report_month)
-        stly_canary = ancillary_parse_canary_status(stly_canary_file, stly_month)
+        stly_canary = ancillary_parse_canary_status(stly_canary_file, stly_month) if history is None else None
 
         current_oaky = None
         stly_oaky = None
@@ -20478,7 +20919,7 @@ def ancillary_status_build_multi_month_report(
                     f"Current Oaky export has no rows for {report_month.strftime('%B %Y')}; "
                     "that month was built from Canary only."
                 )
-        if stly_oaky_file is not None:
+        if history is None and stly_oaky_file is not None:
             if stly_key in stly_oaky_months:
                 stly_oaky = ancillary_parse_oaky_status(stly_oaky_file, stly_month)
             else:
@@ -20493,11 +20934,11 @@ def ancillary_status_build_multi_month_report(
         )
         stly_nor1 = (
             ancillary_parse_nor1_status(stly_nor1_file, stly_month)
-            if stly_nor1_file is not None else None
+            if history is None and stly_nor1_file is not None else None
         )
 
         current = ancillary_combine_status_sources(current_canary, current_oaky, current_nor1)
-        stly = ancillary_combine_status_sources(stly_canary, stly_oaky, stly_nor1)
+        stly = _ar_history_adapter(history) if history is not None else ancillary_combine_status_sources(stly_canary, stly_oaky, stly_nor1)
 
         mkey = f"{report_month.year}-{report_month.month:02d}"
         summary = _ar_status_write_month_sheet(
@@ -20511,6 +20952,9 @@ def ancillary_status_build_multi_month_report(
             engagement=engagement_by_month.get(mkey, []),
             staff_messages=staff_messages_by_month.get(mkey, []),
         )
+        if history is not None:
+            _ar_history_apply(wb[report_month.strftime("%b").upper()],history,report_month,property_name)
+            summary["historicalSource"]=history["source_name"]
         summaries.append(summary)
 
     out = io.BytesIO()
@@ -20553,7 +20997,11 @@ def _ar_status_month_options(count=18):
     for _ in range(count):
         out.append(cursor)
         cursor = (cursor - datetime.timedelta(days=1)).replace(day=1)
-    return out
+    future=[]
+    for offset in range(1,13):
+        absolute=today_month.year*12+today_month.month-1+offset
+        future.append(datetime.date(absolute//12,absolute%12+1,1))
+    return out+future
 
 
 
@@ -20917,10 +21365,11 @@ def ancillary_build_snt_multi_month_report(
 
     profile, _ = ancillary_profile(property_name)
     uses_snt_stly = profile.get("stlySource") == "SNT"
-    if uses_snt_stly:
+    legacy_history=any(not _ar_report_history_enabled(b["report_month"]) for b in month_inputs)
+    if legacy_history and uses_snt_stly:
         if stly_addon_file is None or stly_upsell_file is None:
             raise ValueError("This property uses SNT for STLY. Upload the grouped STLY Add On Production and Upsell files.")
-    elif canary_history_file is None:
+    elif legacy_history and canary_history_file is None:
         raise ValueError("This property uses Canary for STLY. Upload the grouped historical Canary upsell export.")
 
     combined_bytes = template_bytes
@@ -20937,7 +21386,9 @@ def ancillary_build_snt_multi_month_report(
         )
 
         stly_month = report_month.replace(year=report_month.year - 1)
-        if uses_snt_stly:
+        if _ar_report_history_enabled(report_month):
+            stly_addon_month=stly_upsell_month=month_canary_history=None
+        elif uses_snt_stly:
             stly_addon_month = ancillary_prepare_grouped_snt_month(
                 stly_addon_file, stly_month, "addon"
             )
@@ -21357,13 +21808,17 @@ def _hilton_ancillary_add_month_sheet(
     stly_month = report_month.replace(
         year=report_month.year - 1,
     )
-    stly_nor1 = hilton_ancillary_parse_nor1(
-        nor1_stly_file,
-        report_month=stly_month,
-    )
+    history=_ar_history_load(property_name,report_month) if _ar_report_history_enabled(report_month) else None
+    if history is not None:
+        stly_nor1=_ar_history_adapter(history,kind="hilton")
+    else:
+        stly_nor1 = hilton_ancillary_parse_nor1(
+            nor1_stly_file,
+            report_month=stly_month,
+        )
 
     stly_lobby = (hilton_ancillary_parse_lobby(lobby_stly_file, report_month=stly_month)
-                  if lobby_stly_file is not None else {'rows': [], 'self_parking': None, 'inn_codes': []})
+                  if history is None and lobby_stly_file is not None else {'rows': [], 'self_parking': None, 'inn_codes': []})
 
     def comparison_key(row):
         # The same offer title can occur in both systems; compare each source
@@ -21769,6 +22224,9 @@ def _hilton_ancillary_add_month_sheet(
                            (9, stly_parking['count']), (10, stly_parking['revenue'])]:
             ws.cell(parking_stly_row, col, value).border = border
         ws.cell(parking_stly_row, 10).number_format = '$#,##0.00'
+
+    if history is not None:
+        _ar_history_apply(ws,history,report_month,property_name)
 
     expected_inn = HILTON_INNCODES.get(property_name)
     warnings = []
@@ -22321,10 +22779,14 @@ def _ihg_ancillary_add_month_sheet(
         report_month=report_month,
     )
     stly_month = report_month.replace(year=report_month.year - 1)
-    stly_nor1 = hilton_ancillary_parse_nor1(
-        nor1_stly_file,
-        report_month=stly_month,
-    )
+    history=_ar_history_load(property_name,report_month) if _ar_report_history_enabled(report_month) else None
+    if history is not None:
+        stly_nor1=_ar_history_adapter(history,kind="hilton")
+    else:
+        stly_nor1 = hilton_ancillary_parse_nor1(
+            nor1_stly_file,
+            report_month=stly_month,
+        )
 
     main_rows = [dict(r) for r in current_nor1["rows"]]
     main_rows.sort(key=_hilton_ar_main_sort_key)
@@ -22474,6 +22936,9 @@ def _ihg_ancillary_add_month_sheet(
             ws.cell(row, col).border = Border()
 
     _ihg_write_messaging_overview(ws, property_name, report_month, messaging)
+
+    if history is not None:
+        _ar_history_apply(ws,history,report_month,property_name)
 
     return {
         "month": report_month,
@@ -23165,6 +23630,7 @@ def _plymouth_update_dynamic_variance(ws, layout, week_slot):
     """Rebuild variance formulas for every completed weekly snapshot."""
     for slot in range(1, int(week_slot) + 1):
         count_col, revenue_col = PLYMOUTH_WEEKLY_COLS[slot]
+        mode=ws.cell(40+slot,52).value if ws.cell(39,52).value==f'{int(float(ws.cell(2,1).value))}-{ws.title}' else None
 
         for r in range(layout["variance_first"], layout["variance_total"]):
             name = str(ws.cell(r, 1).value or "").strip()
@@ -23193,6 +23659,10 @@ def _plymouth_update_dynamic_variance(ws, layout, week_slot):
             f"=SUM({revenue_letter}{layout['variance_first']}:"
             f"{revenue_letter}{total_row - 1})"
         )
+        if mode in ('missing','revenue'):
+            for row in range(layout['variance_first'],total_row+1):ws.cell(row,count_col).value=None
+        if mode=='missing':
+            for row in range(layout['variance_first'],total_row+1):ws.cell(row,revenue_col).value=None
 
 
 def _plymouth_excel_date(value):
@@ -23695,6 +24165,7 @@ def plymouth_build_weekly_update(
     messaging=None,
     engagement_rate=None,
     month_end=False,
+    history_full_month=False,
 ):
     """Update one Plymouth weekly MTD snapshot inside the existing month tab."""
     journal_values = journal_values or []
@@ -23711,6 +24182,11 @@ def plymouth_build_weekly_update(
     )
     layout = _plymouth_section_layout(ws, report_month.year)
     count_col, revenue_col = PLYMOUTH_WEEKLY_COLS[int(week_slot)]
+    if _ar_report_history_enabled(report_month):
+        history_tag=f'{report_month.year}-{sheet_name}'
+        if ws.cell(39,52).value!=history_tag:
+            for row in range(40,46):ws.cell(row,52).value=None
+        ws.cell(39,52).value=history_tag
 
     # Parse current-year MTD source.
     profile, key = ancillary_profile("Hotel 1620")
@@ -23737,22 +24213,30 @@ def plymouth_build_weekly_update(
     ]
     main = journal_rows + main + upgrades["byRoomType"]
 
-    # Parse STLY MTD source.
-    stly = ancillary_parse_snt_history(
-        _ar_file_rows(stly_addon_file),
-        _ar_file_rows(stly_upsell_file),
-        key,
-    )
-    if profile.get("stlyJournal"):
-        rows = []
-        for i, j in enumerate(profile.get("journal", [])[:2]):
-            value = (
-                stly_journal_values[i]
-                if i < len(stly_journal_values)
-                else None
-            )
-            rows.append({"name": j["report"], "revenue": value})
-        stly = ancillary_apply_stly_journal(stly, rows)
+    # Completed reports replace historical raw exports from February 2027.
+    use_history=_ar_report_history_enabled(report_month)
+    history=None;history_warning=None
+    if use_history:
+        prior_cutoff=week_date.replace(year=report_month.year-1,day=min(week_date.day,calendar.monthrange(report_month.year-1,report_month.month)[1]))
+        history,history_warning=_ar_weekly_report_history('Hotel 1620',report_month,prior_cutoff,month_end,history_full_month)
+        stly=_ar_history_adapter(history) if history is not None else {'rows':[],'byItem':{},'itemizedRows':[],'totals':{}}
+    else:
+        # Parse STLY MTD source.
+        stly = ancillary_parse_snt_history(
+            _ar_file_rows(stly_addon_file),
+            _ar_file_rows(stly_upsell_file),
+            key,
+        )
+        if profile.get("stlyJournal"):
+            rows = []
+            for i, j in enumerate(profile.get("journal", [])[:2]):
+                value = (
+                    stly_journal_values[i]
+                    if i < len(stly_journal_values)
+                    else None
+                )
+                rows.append({"name": j["report"], "revenue": value})
+            stly = ancillary_apply_stly_journal(stly, rows)
 
     # Clean up duplicate alias-only variance rows that may exist from an older
     # Plymouth weekly build before capturing ranges/adding any new rows.
@@ -23869,10 +24353,28 @@ def plymouth_build_weekly_update(
         week_slot=int(week_slot),
     )
 
+    if use_history:
+        # Preserve missing historical metrics as blanks, including totals.
+        for row in range(layout['stly_first'],layout['stly_total']+1):
+            if history is None or 'count' not in history['metrics'].values():ws.cell(row,count_col).value=None
+            if history is None:ws.cell(row,revenue_col).value=None
+        if history is None or not history.get('itemizedRows'):
+            for row in range(layout['stly_item_first'],layout['stly_item_end']):
+                ws.cell(row,count_col).value=None;ws.cell(row,revenue_col).value=None
+        revenue_only=history is None or not {'count','revenue'}<=set(history['metrics'].values())
+        ws.cell(40+int(week_slot),52,'missing' if history is None else 'revenue' if revenue_only else 'all')
+        if revenue_only:
+            for row in range(layout['variance_first'],layout['variance_total']+1):ws.cell(row,count_col).value=None
+        if history is None:
+            for row in range(layout['variance_first'],layout['variance_total']+1):ws.cell(row,revenue_col).value=None
+        else:_ar_history_copy_side_tables(ws,history,report_month)
+        ws.column_dimensions['AZ'].hidden=True
     out = io.BytesIO()
     wb.save(out)
 
     summary = {
+        "historicalWarning":history_warning,
+        "historicalSource":history["source_name"] if history else None,
         "sheet": sheet_name,
         "monthCreated": bool(month_created),
         "monthTemplateSource": month_template_source,
@@ -28716,14 +29218,7 @@ def _render_arev_hilton_tab():
         key="har_property",
     )
 
-    today_month = datetime.date.today().replace(day=1)
-    month_options = []
-    cursor = today_month
-    for _ in range(18):
-        month_options.append(cursor)
-        cursor = (
-            cursor.replace(day=1) - datetime.timedelta(days=1)
-        ).replace(day=1)
+    month_options = _ar_status_month_options(18)
 
     default_months = month_options[:3]
     har_months = st.multiselect(
@@ -28738,7 +29233,8 @@ def _render_arev_hilton_tab():
         ),
     )
 
-    st.markdown("**Upload four grouped source files**")
+    st.markdown("**Upload grouped source files**")
+    st.caption("Upload current-year NOR1 and Lobby. Historical raw files are only required through January 2027.")
     st.caption(
         "Each file can contain every month selected above. The tool "
         "splits NOR1 by Report Date and Lobby by Stay Date."
@@ -28761,26 +29257,30 @@ def _render_arev_hilton_tab():
         )
 
     with gc1:
-        har_nor1_stly = st.file_uploader(
-            "STLY NOR1 — matching prior-year months",
-            type=["xlsx"],
-            key="har_nor1_stly_grouped",
-        )
+        har_nor1_stly=None
+        if not (bool(har_months) and all(_ar_report_history_enabled(m) for m in har_months)):
+            har_nor1_stly = st.file_uploader(
+                "STLY NOR1 — matching prior-year months",
+                type=["xlsx"],
+                key="har_nor1_stly_grouped",
+            )
 
     with gc2:
-        har_lobby_stly = st.file_uploader(
-            "STLY Lobby Add-ons — matching prior-year months",
-            type=["xlsx"],
-            key="har_lobby_stly_grouped",
-        )
+        har_lobby_stly=None
+        if not (bool(har_months) and all(_ar_report_history_enabled(m) for m in har_months)):
+            har_lobby_stly = st.file_uploader(
+                "STLY Lobby Add-ons — matching prior-year months",
+                type=["xlsx"],
+                key="har_lobby_stly_grouped",
+            )
 
     all_ready = bool(har_months) and all([
         har_nor1_current is not None,
         har_lobby is not None,
-        har_nor1_stly is not None,
-        har_lobby_stly is not None,
+        all(_ar_report_history_enabled(m) for m in har_months) or (har_nor1_stly is not None and har_lobby_stly is not None),
     ])
 
+    st.caption("From February 2027 onward, STLY comes from the completed prior-year ancillary report in Drive; historical raw uploads are not required.")
     month_uploads = []
     for month_date in sorted(har_months):
         month_dt = datetime.datetime(
@@ -29046,16 +29546,20 @@ def _render_arev_independent_tab():
             )
 
             st.markdown(f"**STLY MTD source — {pw_month_dt.year - 1}**")
-            pw_stly_addon = st.file_uploader(
-                f"Plymouth {pw_month_dt.year - 1} SNT Add On Production",
-                type=["csv", "xlsx"],
-                key="pw_stly_addon",
-            )
-            pw_stly_upsell = st.file_uploader(
-                f"Plymouth {pw_month_dt.year - 1} SNT Upsell By Day/User",
-                type=["csv", "xlsx"],
-                key="pw_stly_upsell",
-            )
+            pw_stly_addon=None
+            if not _ar_report_history_enabled(pw_month_dt):
+                pw_stly_addon = st.file_uploader(
+                    f"Plymouth {pw_month_dt.year - 1} SNT Add On Production",
+                    type=["csv", "xlsx"],
+                    key="pw_stly_addon",
+                )
+            pw_stly_upsell=None
+            if not _ar_report_history_enabled(pw_month_dt):
+                pw_stly_upsell = st.file_uploader(
+                    f"Plymouth {pw_month_dt.year - 1} SNT Upsell By Day/User",
+                    type=["csv", "xlsx"],
+                    key="pw_stly_upsell",
+                )
 
             st.markdown("**Revenue by Agent source**")
             pw_commission = st.file_uploader(
@@ -29138,11 +29642,14 @@ def _render_arev_independent_tab():
                         key="pw_engagement",
                     )
 
+            pw_history_full_month=False
+            if _ar_report_history_enabled(pw_month_dt):
+                pw_history_full_month=st.checkbox("Compare each week with the full prior-year month",value=False,key="pw_history_full_month",help="Otherwise a matching dated prior-year snapshot is required; missing STLY stays blank.")
+                st.caption("Historical figures come from the completed prior-year report in Drive.")
             pw_ready = all([
                 pw_addon is not None,
                 pw_upsell is not None,
-                pw_stly_addon is not None,
-                pw_stly_upsell is not None,
+                _ar_report_history_enabled(pw_month_dt) or (pw_stly_addon is not None and pw_stly_upsell is not None),
                 pw_commission is not None,
             ])
 
@@ -29194,6 +29701,7 @@ def _render_arev_independent_tab():
                             messaging=pw_messaging,
                             engagement_rate=pw_engagement / 100.0,
                             month_end=pw_month_end,
+                            history_full_month=pw_history_full_month,
                         )
 
                         st.session_state["pw_output"] = updated_bytes
@@ -29210,6 +29718,7 @@ def _render_arev_independent_tab():
 
             if st.session_state.get("pw_output"):
                 ps = st.session_state.get("pw_summary", {})
+                if ps.get("historicalWarning"):st.warning(ps["historicalWarning"])
                 pc1, pc2, pc3, pc4 = st.columns(4)
                 pc1.metric("Current rows", ps.get("currentWritten", 0))
                 pc2.metric("STLY rows", ps.get("stlyWritten", 0))
@@ -29389,34 +29898,42 @@ def _render_arev_independent_tab():
             )
 
         ar_grouped_stly_addon = ar_grouped_stly_upsell = ar_grouped_canary_history = None
-        st.markdown(f"**STLY grouped source — {ar_profile.get('stlySource')}**")
+        st.markdown('**STLY — completed prior-year report in Drive**' if ar_months and all(_ar_report_history_enabled(m) for m in ar_months) else f"**STLY grouped source — {ar_profile.get('stlySource')}**")
         if ar_profile.get('stlySource') == 'SNT':
             gstly1, gstly2 = st.columns(2)
             with gstly1:
-                ar_grouped_stly_addon = st.file_uploader(
-                    "STLY SNT Add On Production — all matching prior-year months",
-                    type=["csv", "xlsx"],
-                    key=f"ar_grouped_stly_addon_{ar_key}",
-                )
+                ar_grouped_stly_addon=None
+                if not (bool(ar_months) and all(_ar_report_history_enabled(m) for m in ar_months)):
+                    ar_grouped_stly_addon = st.file_uploader(
+                        "STLY SNT Add On Production — all matching prior-year months",
+                        type=["csv", "xlsx"],
+                        key=f"ar_grouped_stly_addon_{ar_key}",
+                    )
             with gstly2:
-                ar_grouped_stly_upsell = st.file_uploader(
-                    "STLY SNT Upsell By Day/User — all matching prior-year months",
-                    type=["csv", "xlsx"],
-                    key=f"ar_grouped_stly_upsell_{ar_key}",
-                )
+                ar_grouped_stly_upsell=None
+                if not (bool(ar_months) and all(_ar_report_history_enabled(m) for m in ar_months)):
+                    ar_grouped_stly_upsell = st.file_uploader(
+                        "STLY SNT Upsell By Day/User — all matching prior-year months",
+                        type=["csv", "xlsx"],
+                        key=f"ar_grouped_stly_upsell_{ar_key}",
+                    )
         else:
-            ar_grouped_canary_history = st.file_uploader(
-                "Historical Canary Upsells — all matching prior-year months",
-                type=["csv", "xlsx"],
-                key=f"ar_grouped_canary_history_{ar_key}",
-                help="One Canary export can contain all matching STLY months; Arrival Date is used to split them.",
-            )
+            ar_grouped_canary_history=None
+            if not (bool(ar_months) and all(_ar_report_history_enabled(m) for m in ar_months)):
+                ar_grouped_canary_history = st.file_uploader(
+                    "Historical Canary Upsells — all matching prior-year months",
+                    type=["csv", "xlsx"],
+                    key=f"ar_grouped_canary_history_{ar_key}",
+                    help="One Canary export can contain all matching STLY months; Arrival Date is used to split them.",
+                )
 
         ar_month_bundles = []
         ar_all_required = bool(ar_months) and ar_grouped_addon is not None and ar_grouped_upsell is not None
-        if ar_profile.get('stlySource') == 'SNT':
+        legacy_history=any(not _ar_report_history_enabled(m) for m in ar_months)
+        st.caption('From February 2027 onward, STLY comes from completed prior-year reports in Drive. Historical uploads are only required for earlier months.')
+        if legacy_history and ar_profile.get('stlySource') == 'SNT':
             ar_all_required = ar_all_required and ar_grouped_stly_addon is not None and ar_grouped_stly_upsell is not None
-        else:
+        elif legacy_history:
             ar_all_required = ar_all_required and ar_grouped_canary_history is not None
 
         for month_date in ar_months:
@@ -29986,6 +30503,7 @@ def _marg_weekly_read_state(workbook_bytes, report_month):
         state['dates'] = [get(5+i,meta) for i in range(5)]
         state['stlyDates'] = [get(11+i,meta) for i in range(5)]
         state['grouping'] = get(16,meta) or 'category'
+        state['revenueOnlySTLY'] = [bool(get(24+i,meta)) for i in range(5)]
         state['manualMapping'] = bool(get(18,meta))
         state['manualSlots'] = [bool(get(19+i,meta)) for i in range(5)]
         sr = next((i for i in range(1,len(rows)+1) if get(i,1)=='STLY'),None)
@@ -30163,7 +30681,7 @@ def margaritaville_rebase_weekly_update(preview_base, live_bytes, report_month,
                                       stly_oaky_file=None, messaging=None, month_end=False,
                                       all_statuses=False, stly_all_statuses=False,
                                       stly_canary_file=None, manual_addons_file=None,
-                                      manual_count_sales=False):
+                                      manual_count_sales=False, history_full_month=False):
     """Reapply the requested snapshot to the newest workbook if its slot is unchanged.
 
     Harmless re-exports and changes elsewhere do not block saving. Concurrent
@@ -30178,7 +30696,7 @@ def margaritaville_rebase_weekly_update(preview_base, live_bytes, report_month,
         week_date, oaky_file, stly_oaky_file, messaging=messaging, month_end=month_end,
         all_statuses=all_statuses, stly_all_statuses=stly_all_statuses,
         stly_canary_file=stly_canary_file, manual_addons_file=manual_addons_file,
-        manual_count_sales=manual_count_sales)
+        manual_count_sales=manual_count_sales, history_full_month=history_full_month)
 
 
 def _marg_weekly_drive_version(service, file_id):
@@ -30287,7 +30805,7 @@ def _marg_weekly_make_sheet(report_month, state):
                     value=record[key][slot][j] if key!='variance' else None
                     if key=='variance':
                         a,b=record['current'][slot][j],record['stly'][slot][j]
-                        if a is not None and b is not None:
+                        if a is not None and b is not None and (j==1 or not state.get('revenueOnlySTLY',[False]*5)[slot]):
                             # Name lookup stays correct when a new offer changes either list.
                             left=(f'SUMIF($A$4:$A${ct-1},$A{r},{L}$4:{L}${ct-1})'
                                   if current_records else '0')
@@ -30301,6 +30819,7 @@ def _marg_weekly_make_sheet(report_month, state):
                                    f'=IF(COUNT({L}{first}:{L}{total-1})=0,"",SUM({L}{first}:{L}{total-1}))')
                 else:
                     total_formula=0 if state['dates' if key!='stly' else 'stlyDates'][slot] else None
+                if key=='variance' and j!=1 and state.get('revenueOnlySTLY',[False]*5)[slot]:total_formula=None
                 put(total,c0+j,total_formula,'FFF3F3F3',True,fmt='#,##0' if j==0 else currency).border=border
         for i,record in enumerate(section_records):
             put(first+i,1,record['name'],navy,True,white).border=border
@@ -30318,12 +30837,12 @@ def _marg_weekly_make_sheet(report_month, state):
                           if current_records else '0')
                     right=(f'IFERROR(INDEX($V${sf}:$V${st-1},MATCH($A{r},$A${sf}:$A${st-1},0)),0)'
                            if stly_records else '0')
-                    if all(isinstance(record[period][latest][0], (int,float))
+                    if not state.get('revenueOnlySTLY',[False]*5)[latest] and all(isinstance(record[period][latest][0], (int,float))
                            and record[period][latest][0] > 0
                            and record[period][latest][1] is not None for period in ('current','stly')):
                         value=f'={left}-{right}'
                 else:
-                    value=f'=IF(OR(V{ct}="",V{st}=""),"",V{ct}-V{st})'
+                    value=None if state.get('revenueOnlySTLY',[False]*5)[latest] else f'=IF(OR(V{ct}="",V{st}=""),"",V{ct}-V{st})'
             put(r,22,value,bold=True,fmt=currency).border=border
         for r in [header+1,total]:
             for c in range(1,23):ws.cell(r,c).border=border
@@ -30352,7 +30871,7 @@ def _marg_weekly_make_sheet(report_month, state):
     notes=['Weekly figures are cumulative MTD snapshots. Do not add weeks together.',
            'Expired/denied amounts are tracked separately from approved revenue.',
            'Blank status columns mean the export did not establish those amounts.',
-           'STLY combines the supplied Oaky and Canary upsell exports.',
+           'STLY uses the completed prior-year report from February 2027 onward.',
            'Commission-form additions, when uploaded, are included in approved revenue.',
            f'First reporting slot: Week {state["firstWeek"]}; earlier unrun weeks stay blank.']
     for r,text in enumerate(notes,13):
@@ -30363,7 +30882,9 @@ def _marg_weekly_make_sheet(report_month, state):
     ws.cell(1,52,'MARGARITAVILLE_WEEKLY_OAKY_V2');ws.cell(2,52,report_month.year)
     ws.cell(3,52,report_month.month);ws.cell(4,52,state['firstWeek']);ws.cell(16,52,state.get('grouping','deal'))
     ws.cell(18,52,state.get('manualMapping',False))
-    for slot in range(5):ws.cell(19+slot,52,state.get('manualSlots',[False]*5)[slot])
+    for slot in range(5):
+        ws.cell(19+slot,52,state.get('manualSlots',[False]*5)[slot])
+        ws.cell(24+slot,52,state.get('revenueOnlySTLY',[False]*5)[slot])
     for slot in range(5):
         ws.cell(5+slot,52,state['dates'][slot]);ws.cell(11+slot,52,state['stlyDates'][slot])
         for i,(_,key,_) in enumerate(MARG_WEEKLY_MESSAGE_FIELDS):
@@ -30490,7 +31011,7 @@ def margaritaville_build_weekly_update(workbook_bytes, report_month, week_slot,
                                       messaging=None, month_end=False,
                                       all_statuses=False, stly_all_statuses=False,
                                       stly_canary_file=None, manual_addons_file=None,
-                                      manual_count_sales=False):
+                                      manual_count_sales=False, history_full_month=False):
     """Build one explicit weekly MTD snapshot, including a first run in Week 3."""
     week_slot = int(week_slot)
     report_month = datetime.date(report_month.year, report_month.month, 1)
@@ -30507,7 +31028,10 @@ def margaritaville_build_weekly_update(workbook_bytes, report_month, week_slot,
     prior_month = report_month.replace(year=report_month.year-1)
     prior_cutoff = datetime.date(prior_month.year, prior_month.month,
         min(cutoff.day, calendar.monthrange(prior_month.year, prior_month.month)[1]))
-    if stly_oaky_file is not None:
+    use_history=_ar_report_history_enabled(report_month)
+    if use_history and (history_full_month or month_end):
+        prior_cutoff=prior_month.replace(day=calendar.monthrange(prior_month.year,prior_month.month)[1])
+    if stly_oaky_file is not None and not use_history:
         prior = margaritaville_parse_weekly_oaky(stly_oaky_file, prior_month, prior_cutoff, all_statuses=stly_all_statuses)
     state = _marg_weekly_read_state(workbook_bytes, report_month)
     # Keep TY and STLY at the same detail level, and retain that level in
@@ -30527,8 +31051,29 @@ def margaritaville_build_weekly_update(workbook_bytes, report_month, week_slot,
             prior = margaritaville_parse_weekly_oaky(stly_oaky_file, prior_month, prior_cutoff, by_deal=False, all_statuses=stly_all_statuses)
     prior_oaky = prior
     prior_canary = (margaritaville_parse_weekly_canary(stly_canary_file, prior_month, prior_cutoff)
-                    if stly_canary_file is not None else None)
+                    if stly_canary_file is not None and not use_history else None)
     prior = _marg_weekly_combine_stly(prior_oaky, prior_canary)
+    history=None;history_warning=None
+    if use_history:
+        history,history_warning=_ar_weekly_report_history('Margaritaville',report_month,prior_cutoff,month_end,history_full_month)
+        idx=week_slot-1
+        state.setdefault('revenueOnlySTLY',[False]*5)[idx]=True
+        # An unavailable comparison must never retain stale STLY for this slot.
+        for record in state['records'].values():record['stly'][idx]=[None]*4
+        state['stlyDates'][idx]=None
+        for _,key,_ in MARG_WEEKLY_MESSAGE_FIELDS:state['messaging'][idx].pop(key+'STLY',None)
+        if history is not None:
+            fields=set(history['metrics'].values())
+            state['revenueOnlySTLY'][idx]={'revenue' if m=='approved' else m for m in fields}!={'count','revenue','expired','denied'}
+            items={}
+            for row in history['rows']:
+                key=_ar_norm(row['name']);item=items.setdefault(key,dict(name=row['name'],count=None,revenue=0.,expired=None,denied=None))
+                item['revenue']+=row.get('revenue',row.get('approved')) or 0.
+                for metric in ('count','expired','denied'):
+                    if row.get(metric) is not None:item[metric]=(item[metric] or 0)+row[metric]
+            prior={'items':items,'hasCounts':'count' in fields,'coverage':{m:m in fields for m in ('expired','denied')},
+                   'total':history['totals'].get('revenue',history['totals'].get('approved')) or 0.,'grouping':grouping}
+            state['messaging'][idx].update(_ar_history_message_values(history))
     oaky_total = current['total']
     manual = None
     if state.get('manualMapping') and manual_addons_file is None:
@@ -30587,6 +31132,7 @@ def margaritaville_build_weekly_update(workbook_bytes, report_month, week_slot,
         state['stlyDates'][idx] = prior_cutoff.isoformat()
     # None means 'not supplied', not a zero messaging result.
     for key, value in (messaging or {}).items():
+        if use_history and key.endswith('STLY'):continue
         if value is not None:
             if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
                 raise ValueError(f'Invalid messaging value for {key}.')
@@ -30605,6 +31151,7 @@ def margaritaville_build_weekly_update(workbook_bytes, report_month, week_slot,
                     'stlyOakyRevenue': prior_oaky['total'] if prior_oaky is not None else None,
                     'stlyCanaryRevenue': prior_canary['total'] if prior_canary is not None else None,
                     'statusTotals': current['statusTotals'], 'hasCounts': current['hasCounts'], 'latestRevenueDate': current['latest'],
+                    'historicalWarning':history_warning, 'historicalSource':history['source_name'] if history else None,
                     'categories': [x['name'] for x in state['records'].values()]}
 
 
@@ -30628,6 +31175,11 @@ def _render_margaritaville_weekly_tab():
     options = _ar_status_month_options(18)
     report_month = st.selectbox('Report month', options,
         format_func=lambda d: d.strftime('%B %Y'), key='marg_weekly_month')
+    history_full_month=False
+    if _ar_report_history_enabled(report_month):
+        history_full_month=st.checkbox('Compare each week with the full prior-year month',value=False,key='marg_history_full_month',
+            help='Otherwise use a matching snapshot date. If none is available, STLY stays blank until Month End.')
+        st.caption('Historical figures and Canary messaging come from the completed prior-year report in Drive.')
     default_slot = 3 if (report_month.year, report_month.month) == (2026, 11) else 1
     slot = st.selectbox('Week to update', [1, 2, 3, 4, 5], index=default_slot-1,
         format_func=lambda x: f'Week {x}' if x < 5 else 'Month End',
@@ -30655,10 +31207,14 @@ def _render_margaritaville_weekly_tab():
         current = st.file_uploader('Oaky — current-year month-to-date revenue',
             type=['csv','xlsx'], key='marg_weekly_oaky_current')
     with c2:
-        prior = st.file_uploader('Oaky — STLY month-to-date revenue (optional)',
-            type=['csv','xlsx'], key='marg_weekly_oaky_prior')
-        prior_canary = st.file_uploader('Canary — STLY month-to-date upsells (optional)',
-            type=['csv','xlsx'], key='marg_weekly_canary_prior')
+        prior=None
+        if not (_ar_report_history_enabled(report_month)):
+            prior = st.file_uploader('Oaky — STLY month-to-date revenue (optional)',
+                type=['csv','xlsx'], key='marg_weekly_oaky_prior')
+        prior_canary=None
+        if not (_ar_report_history_enabled(report_month)):
+            prior_canary = st.file_uploader('Canary — STLY month-to-date upsells (optional)',
+                type=['csv','xlsx'], key='marg_weekly_canary_prior')
     manual_addons = st.file_uploader('Margaritaville Employee Commission Recognition Form Responses (optional)',
         type=['csv','xlsx'], key='marg_weekly_manual_addons')
     manual_count_sales = st.checkbox('Count each commission-form response as one additional upsell',
@@ -30697,7 +31253,7 @@ def _render_margaritaville_weekly_tab():
     def digest(file):
         return hashlib.sha256(_ar_upload_bytes(file)).hexdigest() if file is not None else None
     signature = ('marg-weekly-status-v5', report_month.isoformat(), slot, week_date.isoformat(), source,
-                 digest(reference), digest(current), digest(prior), digest(prior_canary), digest(manual_addons), manual_count_sales, all_statuses, stly_all_statuses, tuple(sorted(messaging.items())))
+                 digest(reference), digest(current), digest(prior), digest(prior_canary), digest(manual_addons), manual_count_sales, history_full_month, all_statuses, stly_all_statuses, tuple(sorted(messaging.items())))
     if st.session_state.get('marg_weekly_signature') != signature:
         st.session_state.pop('marg_weekly_result', None)
     if st.button('Build Margaritaville Weekly Update', key='marg_weekly_build', type='primary',
@@ -30714,7 +31270,8 @@ def _render_margaritaville_weekly_tab():
             out, summary = margaritaville_build_weekly_update(
                 base, report_month, slot, week_date, current, prior,
                 messaging=messaging, month_end=slot == 5,
-                all_statuses=all_statuses, stly_all_statuses=stly_all_statuses, stly_canary_file=prior_canary, manual_addons_file=manual_addons, manual_count_sales=manual_count_sales)
+                all_statuses=all_statuses, stly_all_statuses=stly_all_statuses, stly_canary_file=prior_canary, manual_addons_file=manual_addons, manual_count_sales=manual_count_sales, history_full_month=history_full_month)
+            if summary.get('historicalWarning'):st.warning(summary['historicalWarning'])
             st.session_state['marg_weekly_result'] = {'bytes': out, 'base': base,
                 'target': target, 'summary': summary}
             st.session_state['marg_weekly_signature'] = signature
@@ -30755,7 +31312,7 @@ def _render_margaritaville_weekly_tab():
                     result['base'], live, report_month, slot, week_date,
                     current, prior, messaging=messaging, month_end=slot == 5,
                     all_statuses=all_statuses, stly_all_statuses=stly_all_statuses,
-                    stly_canary_file=prior_canary, manual_addons_file=manual_addons, manual_count_sales=manual_count_sales)
+                    stly_canary_file=prior_canary, manual_addons_file=manual_addons, manual_count_sales=manual_count_sales, history_full_month=history_full_month)
                 if _marg_weekly_drive_version(svc, target['file_id']) != version:
                     raise ValueError('The workbook changed during saving. Rebuild before trying again.')
                 drive_upload(svc, target['file_id'], rebased, target['file_name'])
@@ -30824,11 +31381,13 @@ def _render_arev_status_brand_tab(brand, properties, *, use_oaky=False, use_nor1
             key=f"status_current_canary_{brand}",
         )
     with c2:
-        status_stly_canary = st.file_uploader(
-            "STLY Canary Upsells — matching prior-year months",
-            type=["csv", "xlsx"],
-            key=f"status_stly_canary_{brand}",
-        )
+        status_stly_canary=None
+        if not (bool(status_months) and all(_ar_report_history_enabled(m) for m in status_months)):
+            status_stly_canary = st.file_uploader(
+                "STLY Canary Upsells — matching prior-year months",
+                type=["csv", "xlsx"],
+                key=f"status_stly_canary_{brand}",
+            )
 
     status_current_oaky = status_stly_oaky = None
     status_current_nor1 = status_stly_nor1 = None
@@ -30839,9 +31398,11 @@ def _render_arev_status_brand_tab(brand, properties, *, use_oaky=False, use_nor1
                 "Current-Year NOR1 — all selected months", type=["xlsx"], key=f"status_current_nor1_{brand}"
             )
         with nc2:
-            status_stly_nor1 = st.file_uploader(
-                "STLY NOR1 — matching prior-year months", type=["xlsx"], key=f"status_stly_nor1_{brand}"
-            )
+            status_stly_nor1=None
+            if not (bool(status_months) and all(_ar_report_history_enabled(m) for m in status_months)):
+                status_stly_nor1 = st.file_uploader(
+                    "STLY NOR1 — matching prior-year months", type=["xlsx"], key=f"status_stly_nor1_{brand}"
+                )
 
     if is_margaritaville:
         oc1, oc2 = st.columns(2)
@@ -30852,11 +31413,13 @@ def _render_arev_status_brand_tab(brand, properties, *, use_oaky=False, use_nor1
                 key="status_current_oaky_marg",
             )
         with oc2:
-            status_stly_oaky = st.file_uploader(
-                "STLY Oaky Revenue — matching prior-year months",
-                type=["csv", "xlsx"],
-                key="status_stly_oaky_marg",
-            )
+            status_stly_oaky=None
+            if not (bool(status_months) and all(_ar_report_history_enabled(m) for m in status_months)):
+                status_stly_oaky = st.file_uploader(
+                    "STLY Oaky Revenue — matching prior-year months",
+                    type=["csv", "xlsx"],
+                    key="status_stly_oaky_marg",
+                )
         st.caption(
             "If an Oaky upload does not contain one of the selected months, the builder "
             "will flag that month and build its Canary portion only instead of treating "
@@ -30923,11 +31486,12 @@ def _render_arev_status_brand_tab(brand, properties, *, use_oaky=False, use_nor1
 
             status_engagement_by_month[mkey] = []
 
-    status_ready = bool(status_months) and bool(str(status_property or "").strip()) and status_current_canary is not None and status_stly_canary is not None
+    st.caption("From February 2027 onward, historical totals are read from completed prior-year reports in Drive; STLY raw uploads are only required for earlier months.")
+    status_ready = bool(status_months) and bool(str(status_property or "").strip()) and status_current_canary is not None and (all(_ar_report_history_enabled(m) for m in status_months) or status_stly_canary is not None)
     if is_margaritaville:
-        status_ready = status_ready and status_current_oaky is not None and status_stly_oaky is not None
+        status_ready = status_ready and status_current_oaky is not None and (all(_ar_report_history_enabled(m) for m in status_months) or status_stly_oaky is not None)
     if use_nor1:
-        status_ready = status_ready and status_current_nor1 is not None and status_stly_nor1 is not None
+        status_ready = status_ready and status_current_nor1 is not None and (all(_ar_report_history_enabled(m) for m in status_months) or status_stly_nor1 is not None)
 
     if st.button(
         "Build Multi-Month Ancillary Workbook",
