@@ -6289,412 +6289,14 @@ def _ancillary_normalize_drive_name(value):
     return re.sub(r"[^A-Z0-9]+", " ", str(value or "").upper()).strip()
 
 
-def ancillary_find_drive_report(service, hotel_id, hotel_name, report_month):
-    """Find the hotel's existing Canary/SNT ancillary workbook in Drive.
-
-    Important folder rule:
-      The Ancillary Revenue folder is NOT inside the monthly Revenue Reports
-      folder. It is a separate sibling/descendant under the hotel's Drive tree,
-      e.g.:
-          G: JUL2026 REVENUE REPORTS WOLFEBORO
-          M: ANCILLARY REVENUE REPORTS WOLFEBORO
-
-    Therefore, search from the HOTEL folder tree itself, not from the selected
-    month's Revenue Reports folder.
-
-    Folder match:
-      - ANCILLARY REVENUE REPORTS
-      - ANCILLARY REVENUE FILES
-
-    Workbook match inside that folder:
-      - filename contains REPORT
-      - and contains CANARY, SNT, or NOR1
-
-    Matching is case/punctuation insensitive. If multiple valid workbooks exist,
-    use the most recently modified one.
-    """
-
-    # Keep the Revenue Reports folder only as a helpful diagnostic so the UI can
-    # still show which year/month tree the hotel resolver sees.
-    year_kw = str(report_month.year)
-    month_kw = report_month.strftime("%b").upper()
-    rev_id, rev_name = _find_rev_reports_folder_for_year(
-        service,
-        hotel_id,
-        year_kw,
-        month_kw,
-    )
-
-    # Search from every known hotel-scope folder, not from rev_id.
-    scope_ids = _hotel_search_scope_ids(service, hotel_id)
-    if not scope_ids:
-        scope_ids = [hotel_id]
-
-    ancillary_folders = []
-    seen = set()
-    frontier = [(sid, 0) for sid in scope_ids]
-    max_depth = 4
-
-    while frontier:
-        parent_id, depth = frontier.pop(0)
-        if not parent_id or parent_id in seen:
-            continue
-        seen.add(parent_id)
-
-        if depth >= max_depth:
-            continue
-
-        q = (
-            "mimeType='application/vnd.google-apps.folder' and trashed=false "
-            f"and '{parent_id}' in parents"
-        )
-
-        page_token = None
-        while True:
-            resp = service.files().list(
-                q=q,
-                fields="nextPageToken,files(id,name,modifiedTime,parents)",
-                pageSize=200,
-                pageToken=page_token,
-                supportsAllDrives=True,
-                includeItemsFromAllDrives=True,
-            ).execute()
-
-            for f in resp.get("files", []):
-                fid = f.get("id")
-                if not fid:
-                    continue
-
-                n = _ancillary_normalize_drive_name(f.get("name"))
-                if (
-                    "ANCILLARY REVENUE REPORTS" in n
-                    or "ANCILLARY REVENUE FILES" in n
-                ):
-                    ancillary_folders.append({
-                        **f,
-                        "_depth": depth + 1,
-                    })
-                else:
-                    frontier.append((fid, depth + 1))
-
-            page_token = resp.get("nextPageToken")
-            if not page_token:
-                break
-
-    if not ancillary_folders:
-        return None, (
-            f"No folder containing 'Ancillary Revenue Reports' or "
-            f"'Ancillary Revenue Files' was found in {hotel_name}'s Drive tree."
-        )
-
-    # Prefer the shallowest match; if tied, prefer most recently modified.
-    ancillary_folders.sort(
-        key=lambda f: (
-            f.get("_depth", 99),
-            str(f.get("modifiedTime", "")),
-        )
-    )
-    min_depth = ancillary_folders[0].get("_depth", 99)
-    same_depth = [
-        f for f in ancillary_folders
-        if f.get("_depth", 99) == min_depth
-    ]
-    same_depth.sort(
-        key=lambda f: str(f.get("modifiedTime", "")),
-        reverse=True,
-    )
-    anc_folder = same_depth[0]
-
-    # Find the report workbook directly inside the ancillary folder.
-    q = f"trashed=false and '{anc_folder['id']}' in parents"
-    files = service.files().list(
-        q=q,
-        fields="files(id,name,mimeType,modifiedTime)",
-        pageSize=200,
-        supportsAllDrives=True,
-        includeItemsFromAllDrives=True,
-    ).execute().get("files", [])
-
-    candidates = []
-    for f in files:
-        if f.get("mimeType") == "application/vnd.google-apps.folder":
-            continue
-
-        n = _ancillary_normalize_drive_name(f.get("name"))
-        if "REPORT" not in n:
-            continue
-        if "CANARY" not in n and "SNT" not in n and "NOR1" not in n:
-            continue
-        candidates.append(f)
-
-    if not candidates:
-        return None, (
-            f"{anc_folder['name']}: no report workbook containing "
-            f"'Canary', 'SNT', or 'NOR1' was found."
-        )
-
-    candidates.sort(
-        key=lambda f: str(f.get("modifiedTime", "")),
-        reverse=True,
-    )
-    target = candidates[0]
-
-    return {
-        "file_id": target["id"],
-        "file_name": target["name"],
-        "mime_type": target.get("mimeType", ""),
-        "folder_id": anc_folder["id"],
-        "folder_name": anc_folder["name"],
-        "revenue_folder_id": rev_id,
-        "revenue_folder_name": rev_name or f"{report_month.year} Revenue Reports",
-    }, None
+def ancillary_find_drive_report(service,hotel_id,hotel_name,report_month):
+    try:return _ar_report_destination(service,hotel_id,hotel_name,report_month),None
+    except Exception as exc:return None,str(exc)
 
 
-def hilton_ancillary_find_drive_report(
-    service,
-    hotel_id,
-    hotel_name,
-    report_month,
-):
-    """Find the Hilton ancillary workbook under one or more hotel Drive roots.
-
-    hotel_id may be a normal Drive folder ID or the app's existing
-    MULTI:<id>,<id>,... grouped-folder value. Every real folder ID is searched
-    separately; the MULTI string itself is never sent to Google Drive.
-    """
-    if str(hotel_id or "").startswith(MULTI_ID_PREFIX):
-        root_ids = [
-            rid.strip()
-            for rid in str(hotel_id)[len(MULTI_ID_PREFIX):].split(",")
-            if rid.strip()
-        ]
-    else:
-        root_ids = [str(hotel_id or "").strip()]
-
-    root_ids = [rid for rid in root_ids if rid]
-    if not root_ids:
-        return None, f"No Drive folder IDs were found for {hotel_name}."
-
-    ancillary_folders = []
-
-    # Search each real hotel root independently. This mirrors the app's
-    # existing MULTI folder handling used by ROB/Forecast/Strategy lookups.
-    for root_id in root_ids:
-        frontier = [(root_id, 0)]
-        visited = set()
-
-        while frontier:
-            parent_id, depth = frontier.pop(0)
-            if parent_id in visited or depth > 5:
-                continue
-            visited.add(parent_id)
-
-            q = (
-                "mimeType='application/vnd.google-apps.folder' "
-                f"and trashed=false and '{parent_id}' in parents"
-            )
-            page_token = None
-
-            try:
-                while True:
-                    resp = service.files().list(
-                        q=q,
-                        fields=(
-                            "nextPageToken,"
-                            "files(id,name,modifiedTime,parents)"
-                        ),
-                        pageSize=200,
-                        pageToken=page_token,
-                        supportsAllDrives=True,
-                        includeItemsFromAllDrives=True,
-                    ).execute()
-
-                    for f in resp.get("files", []):
-                        fid = f.get("id")
-                        if not fid:
-                            continue
-
-                        norm = _ancillary_normalize_drive_name(
-                            f.get("name")
-                        )
-                        if (
-                            "ANCILLARY REVENUE REPORTS" in norm
-                            or "ANCILLARY REVENUE FILES" in norm
-                            or (
-                                "ANCILLARY" in norm
-                                and "REVENUE" in norm
-                            )
-                        ):
-                            ancillary_folders.append({
-                                **f,
-                                "_depth": depth + 1,
-                                "_root_id": root_id,
-                            })
-                        else:
-                            frontier.append((fid, depth + 1))
-
-                    page_token = resp.get("nextPageToken")
-                    if not page_token:
-                        break
-            except Exception:
-                # One stale/inaccessible candidate root should not prevent
-                # searching the other roots in a MULTI mapping.
-                continue
-
-    if not ancillary_folders:
-        return None, (
-            f"No ancillary revenue folder was found in any of "
-            f"{hotel_name}'s Drive locations."
-        )
-
-    # Prefer the shallowest ancillary folder; among ties prefer most recently
-    # modified. Then test each candidate until the workbook is found.
-    ancillary_folders.sort(
-        key=lambda f: (
-            f.get("_depth", 99),
-            -int(
-                re.sub(
-                    r"\D",
-                    "",
-                    str(f.get("modifiedTime", "")),
-                )[:14]
-                or "0"
-            ),
-        )
-    )
-
-    excel_mimes = {
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "application/vnd.ms-excel.sheet.macroEnabled.12",
-        "application/vnd.google-apps.spreadsheet",
-    }
-    raw_excludes = (
-        "CUSTOM EXPORT",
-        "ADD ONS HOTEL LEVEL",
-        "ADD-ONS HOTEL-LEVEL",
-        "BOOKING REPORT",
-        "DASHBOARD",
-        "SRP",
-        "GROUP WASH",
-        "MCAT",
-        "FORECAST",
-        "STRATEGY",
-    )
-
-    hotel_norm = _ancillary_normalize_drive_name(hotel_name)
-    hotel_tokens = [
-        token for token in hotel_norm.split()
-        if len(token) >= 3
-    ]
-    inn_code = HILTON_INNCODES.get(hotel_name, "")
-    inn_norm = _ancillary_normalize_drive_name(inn_code)
-
-    best_candidates = []
-
-    for anc_folder in ancillary_folders:
-        q = f"trashed=false and '{anc_folder['id']}' in parents"
-
-        try:
-            files = service.files().list(
-                q=q,
-                fields="files(id,name,mimeType,modifiedTime)",
-                pageSize=200,
-                supportsAllDrives=True,
-                includeItemsFromAllDrives=True,
-            ).execute().get("files", [])
-        except Exception:
-            continue
-
-        plausible = []
-        for f in files:
-            if f.get("mimeType") == "application/vnd.google-apps.folder":
-                continue
-
-            name = str(f.get("name") or "")
-            norm = _ancillary_normalize_drive_name(name)
-            ext = (
-                name.lower().rsplit(".", 1)[-1]
-                if "." in name
-                else ""
-            )
-
-            is_excel = (
-                f.get("mimeType") in excel_mimes
-                or ext in ("xlsx", "xlsm")
-            )
-            if not is_excel:
-                continue
-
-            if any(ex in norm for ex in raw_excludes):
-                continue
-
-            score = 0
-
-            # Exact known naming pattern gets highest confidence.
-            # Example: "2026 Kansas City NOR1 Upsell report"
-            if "NOR1" in norm:
-                score += 12
-            if "UPSELL" in norm:
-                score += 10
-            if "REPORT" in norm:
-                score += 6
-            if "ANCILLARY" in norm:
-                score += 5
-            if str(report_month.year) in norm:
-                score += 3
-            if inn_norm and inn_norm in norm:
-                score += 8
-
-            matched_hotel_tokens = sum(
-                1 for token in hotel_tokens
-                if token in norm
-            )
-            score += matched_hotel_tokens * 3
-
-            plausible.append({
-                **f,
-                "_score": score,
-                "_folder": anc_folder,
-            })
-
-        if plausible:
-            scored = [f for f in plausible if f["_score"] > 0]
-            if scored:
-                best_candidates.extend(scored)
-            elif len(plausible) == 1:
-                # Unconventional filename, but only one Excel workbook in the
-                # hotel's ancillary folder.
-                best_candidates.append(plausible[0])
-
-    if best_candidates:
-        best_candidates.sort(
-            key=lambda f: (
-                f.get("_score", 0),
-                str(f.get("modifiedTime", "")),
-            ),
-            reverse=True,
-        )
-        target = best_candidates[0]
-        anc_folder = target["_folder"]
-
-        return {
-            "file_id": target["id"],
-            "file_name": target["name"],
-            "mime_type": target.get("mimeType", ""),
-            "folder_id": anc_folder["id"],
-            "folder_name": anc_folder["name"],
-        }, None
-
-    # Ancillary folder exists, but no existing workbook was found. Return the
-    # first valid folder so the caller can create the report there.
-    anc_folder = ancillary_folders[0]
-    return {
-        "file_id": None,
-        "file_name": None,
-        "mime_type": "",
-        "folder_id": anc_folder["id"],
-        "folder_name": anc_folder["name"],
-    }, None
+def hilton_ancillary_find_drive_report(service,hotel_id,hotel_name,report_month):
+    try:return _ar_report_destination(service,hotel_id,hotel_name,report_month),None
+    except Exception as exc:return None,str(exc)
 
 
 def hilton_ancillary_merge_month_sheets(
@@ -19534,6 +19136,105 @@ def ancillary_render_report(
     return out.getvalue()
 
 # February 2027 switches historical inputs to the completed prior-year report.
+def _ar_blank_weekly_workbook(kind,report_month):
+    """Create an empty weekly starting point without requiring a Drive template."""
+    if kind=='plymouth':
+        import base64
+        return base64.b64decode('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')
+    wb=openpyxl.Workbook();ws=wb.active;ws.title='_AR_START'
+    ws['A1']='Margaritaville ancillary report';ws['B1']='AR_BLANK_WEEKLY'
+    out=io.BytesIO();wb.save(out);return out.getvalue()
+
+
+def _ar_report_destination(service,hotel_id,hotel_name,report_month):
+    """Resolve only the requested year; return a creation plan if it is missing."""
+    infos=_annual_folder_choices(service,hotel_id)
+    if not infos:raise ValueError(f'No readable reporting folders for {hotel_name}.')
+    # Discovery may supply a month folder instead of the common reporting root.
+    for info in list(infos.values()):
+        if _annual_is_month_folder(info):
+            for parent in info.get('parents',[]):
+                meta=service.files().get(fileId=parent,fields='id,name,mimeType,parents',supportsAllDrives=True).execute()
+                if _annual_is_year_folder(meta,report_month.year):infos[parent]=meta
+    years={f['id']:f for f in infos.values() if _annual_is_year_folder(f,report_month.year)}
+    roots=[f for f in infos.values() if not re.search(r'20\d{2}',f['name']) and not _annual_is_month_folder(f)]
+    root_ids={f['id'] for f in roots}
+    roots=[f for f in roots if not root_ids.intersection(f.get('parents',[]))]
+    normal=[f for f in roots if not re.search(r'\b(TEST|ARCHIVE|BACKUP|OLD)\b',f['name'],re.I)]
+    roots=normal or roots
+    for root in roots:
+        for child in _annual_children(service,root['id']):
+            if child.get('mimeType')==_ANNUAL_FOLDER_MIME and _annual_is_year_folder(child,report_month.year):years[child['id']]=child
+    if len(years)>1:raise ValueError(f'Multiple {report_month.year} reporting folders for {hotel_name}; select one hotel reporting root.')
+    year=next(iter(years.values()),None)
+    root=None
+    if year is None:
+        # A supplied previous-year root can identify its common parent.
+        if not roots:
+            for info in list(infos.values()):
+                if _annual_is_year_folder(info,report_month.year-1):
+                    for parent in info.get('parents',[]):
+                        meta=service.files().get(fileId=parent,fields='id,name,mimeType,parents',supportsAllDrives=True).execute()
+                        if not re.search(r'20\d{2}',meta['name']):roots.append(meta)
+        roots=list({f['id']:f for f in roots}.values())
+        if len(roots)!=1:raise ValueError(f'Could not uniquely locate the common Revenue Reports folder for {hotel_name}.')
+        root=roots[0]
+        # Recheck a parent discovered above before proposing a new year folder.
+        found=[f for f in _annual_children(service,root['id']) if f.get('mimeType')==_ANNUAL_FOLDER_MIME and _annual_is_year_folder(f,report_month.year)]
+        if len(found)>1:raise ValueError('Multiple matching reporting-year folders; no folder was selected.')
+        year=found[0] if found else None
+    folders=[f for f in _annual_children(service,year['id']) if f.get('mimeType')==_ANNUAL_FOLDER_MIME
+             and 'ANCILLARY' in f['name'].upper() and 'REVENUE' in f['name'].upper()] if year else []
+    if len(folders)>1:raise ValueError(f'Multiple ancillary folders inside {year["name"]}; no folder was selected.')
+    folder=folders[0] if folders else None
+    candidates=[]
+    if folder:
+        for item in _annual_children(service,folder['id']):
+            name=item.get('name','');upper=name.upper()
+            if item.get('mimeType') not in _ANNUAL_EXCEL_MIMES|{'application/vnd.google-apps.spreadsheet'} and not name.lower().endswith(('.xlsx','.xlsm')):continue
+            if any(w in upper for w in ('MASTER','GOAL','AGENDA','FORECAST','STRATEGY')):continue
+            if re.search(r'\b(EXPORT|RAW|PRODUCTION|JOURNAL|COMMISSIONS?)\b',_ancillary_normalize_drive_name(name)):continue
+            declared=re.findall(r'(?<!\d)20\d{2}(?!\d)',name)
+            if declared and str(report_month.year) not in declared:continue
+            if not any(w in upper for w in ('REPORT','ANCILLARY','UPSELL')):continue
+            candidates.append(item)
+    standard=f'{report_month.year} {hotel_name} Ancillary Revenue Report.xlsx'
+    candidates.sort(key=lambda f:(_annual_name_key(f['name'])==_annual_name_key(standard),str(f.get('modifiedTime',''))),reverse=True)
+    selected=candidates[0] if candidates else None
+    return {'file_id':selected['id'] if selected else None,
+            'file_name':selected['name'] if selected else f'{report_month.year} {hotel_name} Ancillary Revenue Report.xlsx',
+            'mime_type':selected.get('mimeType','') if selected else '',
+            'folder_id':folder['id'] if folder else None,
+            'folder_name':folder['name'] if folder else f'M: ANCILLARY REVENUE FILES {hotel_name}',
+            'year_folder_id':year['id'] if year else None,
+            'year_folder_name':year['name'] if year else f'{report_month.year} REVENUE REPORTS {hotel_name}',
+            'year_parent_id':root['id'] if root else None,
+            '_hotel_id':hotel_id,'_hotel_name':hotel_name,'_report_month':report_month}
+
+
+def _ar_create_report(service,target,payload):
+    """Create on explicit Save, rechecking first so repeat runs reuse a report."""
+    fresh=_ar_report_destination(service,target['_hotel_id'],target['_hotel_name'],target['_report_month'])
+    if fresh['file_id']:raise ValueError('An annual report was created after this preview. Rebuild to include it before saving.')
+    year_id=fresh['year_folder_id']
+    if not year_id:
+        year,_=_annual_ensure_folder(service,fresh['year_parent_id'],fresh['year_folder_name']);year_id=year['id']
+    folder_id=fresh['folder_id']
+    if not folder_id:
+        folder,_=_annual_ensure_folder(service,year_id,fresh['folder_name']);folder_id=folder['id']
+    book=openpyxl.load_workbook(io.BytesIO(payload))
+    month_tabs=[name for name in book.sheetnames if re.match(r'^(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(?:$|[ _-])',name,re.I)]
+    if not month_tabs:raise ValueError('The generated workbook has no month tabs to save.')
+    for name in list(book.sheetnames):
+        if name not in month_tabs:del book[name]
+        else:
+            declared=_ar_num(book[name].cell(2,1).value)
+            if declared is not None and declared!=fresh['_report_month'].year:raise ValueError('Build one reporting year at a time before saving to Drive.')
+    out=io.BytesIO();book.save(out)
+    created=drive_create_excel_file(service,folder_id,out.getvalue(),fresh['file_name'])
+    return dict(fresh,file_id=created['id'],file_name=created.get('name',fresh['file_name']),folder_id=folder_id,year_folder_id=year_id)
+
+
 def _ar_report_history_enabled(month):
     return (month.year,month.month) >= (2027,2)
 
@@ -24035,6 +23736,16 @@ def _plymouth_find_month_template_sheet(wb, report_month):
 
 def _plymouth_reset_new_month_sheet(ws, report_month):
     """Reset a copied weekly tab so it is ready for Week 1 of a new month."""
+    ws.cell(1,1).value=f'Plymouth Upsell Overview - {report_month:%B}'
+    ws.cell(2,1).value=report_month.year
+    ws.cell(1,20).value=f'Plymouth Messaging Overview - {report_month:%B}'
+    ws.cell(2,20).value=report_month.year
+    for first,last,c1,c2 in [(4,14,14,19),(16,60,14,19),(6,19,20,22),(22,28,21,23),(32,38,20,21)]:
+        for row in range(first,last+1):
+            for col in range(c1,c2+1):
+                if not isinstance(ws.cell(row,col),openpyxl.cell.cell.MergedCell):ws.cell(row,col).value=None
+    ws.cell(21,21).value=f'{report_month:%b} {report_month.year}'
+    ws.cell(21,22).value='STLY';ws.cell(21,23).value='YoY'
     year_rows = []
     for r in range(1, min(ws.max_row, 220) + 1):
         raw = ws.cell(r, 1).value
@@ -24066,7 +23777,7 @@ def _plymouth_reset_new_month_sheet(ws, report_month):
         end_row = layout[end_key]
         for r in range(first_row, end_row):
             for c in range(2, 12):
-                ws.cell(r, c).value = None
+                if not isinstance(ws.cell(r,c),openpyxl.cell.cell.MergedCell):ws.cell(r,c).value=None
 
     # Clear weekly header values/dates in B:K.
     for header_key in ("current_header", "stly_header", "variance_header"):
@@ -24078,12 +23789,12 @@ def _plymouth_reset_new_month_sheet(ws, report_month):
                 isinstance(ws.cell(r, c).value, str)
                 and ws.cell(r, c).value.startswith("=")
             ):
-                ws.cell(r, c).value = None
+                if not isinstance(ws.cell(r,c),openpyxl.cell.cell.MergedCell):ws.cell(r,c).value=None
 
     # Clear variance weekly cells; the normal updater rebuilds formulas.
     for r in range(layout["variance_first"], layout["variance_total"]):
         for c in range(2, 12):
-            ws.cell(r, c).value = None
+            if not isinstance(ws.cell(r,c),openpyxl.cell.cell.MergedCell):ws.cell(r,c).value=None
 
     # Rebuild clean TOTALS formulas for all five weekly pairs.
     for first_key, total_key in (
@@ -24120,7 +23831,7 @@ def _plymouth_ensure_month_sheet(wb, report_month, week_slot):
     if sheet_name in wb.sheetnames:
         return wb[sheet_name], False, None
 
-    if int(week_slot) != 1:
+    if int(week_slot) != 1 and not ('WEEKLY TEMPLATE' in wb.sheetnames and wb['WEEKLY TEMPLATE']['AZ1'].value=='AR_BLANK_WEEKLY'):
         raise ValueError(
             f"Plymouth weekly tab **{sheet_name}** does not exist yet. "
             f"Run Week 1 first so the app can create the new month tab "
@@ -24180,6 +23891,9 @@ def plymouth_build_weekly_update(
         report_month,
         week_slot,
     )
+    if 'WEEKLY TEMPLATE' in wb.sheetnames and wb['WEEKLY TEMPLATE']['AZ1'].value=='AR_BLANK_WEEKLY':
+        del wb['WEEKLY TEMPLATE']
+        ws['AZ1']=None;ws.column_dimensions['AZ'].hidden=True
     layout = _plymouth_section_layout(ws, report_month.year)
     count_col, revenue_col = PLYMOUTH_WEEKLY_COLS[int(week_slot)]
     if _ar_report_history_enabled(report_month):
@@ -24398,45 +24112,11 @@ def plymouth_build_weekly_update(
     return out.getvalue(), summary
 
 
-def _plymouth_resolve_drive_target(service, report_month):
-    """Resolve Hotel 1620/Plymouth's existing ancillary tracking workbook."""
-    discovered = dict(get_hotels_from_drive())
-    hotel_id = (
-        discovered.get("Hotel 1620")
-        or discovered.get("Plymouth")
-        or discovered.get("1620")
-    )
-    if not hotel_id:
-        for label, folder_id in discovered.items():
-            n = _ar_norm(label)
-            if "1620" in n or "plymouth" in n:
-                hotel_id = folder_id
-                break
-
-    if hotel_id:
-        target, err = ancillary_find_drive_report(
-            service,
-            hotel_id,
-            "1620",
-            report_month,
-        )
-        if target and not err:
-            return target, None
-
-    # Fallback to the older dedicated Plymouth ancillary folder resolver.
-    file_id, name_or_err = find_ancillary_revenue_file(service)
-    if file_id:
-        return {
-            "file_id": file_id,
-            "file_name": name_or_err,
-            "folder_name": ANCILLARY_REVENUE_FOLDER_NAME,
-        }, None
-
-    return None, (
-        name_or_err
-        if isinstance(name_or_err, str)
-        else "Plymouth ancillary tracking workbook was not found in Drive."
-    )
+def _plymouth_resolve_drive_target(service,report_month):
+    matches=[(name,fid) for name,fid in get_hotels_from_drive() if '1620' in str(name) or 'plymouth' in str(name).lower()]
+    if len(matches)!=1:return None,'Could not uniquely locate Hotel 1620 reporting folders.'
+    name,hotel_id=matches[0]
+    return ancillary_find_drive_report(service,hotel_id,name,report_month)
 
 
 # ── Ancillary Revenue (Plymouth/Hotel 1620 only, for now) ────────────────────
@@ -29343,6 +29023,7 @@ def _render_arev_hilton_tab():
                             f"with the current Drive connection."
                         )
 
+                    if len({item['report_month'].year for item in month_uploads})!=1:raise ValueError('Select months within one year when saving an annual report.')
                     reference_month = max(
                         item["report_month"]
                         for item in month_uploads
@@ -29385,12 +29066,8 @@ def _render_arev_hilton_tab():
                             f"{', '.join(inserted_tabs)}."
                         )
                     else:
-                        created = drive_create_excel_file(
-                            svc,
-                            target["folder_id"],
-                            har_output,
-                            st.session_state["har_filename"],
-                        )
+                        created_target=_ar_create_report(svc,target,har_output)
+                        created={'id':created_target['file_id'],'name':created_target['file_name']}
                         drive_status = (
                             f"Created **{created.get('name', st.session_state['har_filename'])}** "
                             f"in **{target['folder_name']}**."
@@ -29672,9 +29349,8 @@ def _render_arev_independent_tab():
                                 target_err or "Plymouth tracking workbook not found."
                             )
 
-                        original_bytes = drive_download(
-                            svc, target["file_id"]
-                        )
+                        original_bytes = (drive_download(svc,target['file_id']) if target['file_id']
+                                          else _ar_blank_weekly_workbook('plymouth',pw_month_dt))
 
                         pw_messaging = {
                             "msgTotal": pw_msg_total,
@@ -29792,18 +29468,13 @@ def _render_arev_independent_tab():
                             target = st.session_state["pw_target"]
                             original = st.session_state["pw_original"]
 
-                            st.session_state["pw_drive_undo"] = {
-                                "file_id": target["file_id"],
-                                "file_name": target["file_name"],
-                                "bytes": original,
-                            }
-
-                            drive_upload(
-                                svc,
-                                target["file_id"],
-                                st.session_state["pw_output"],
-                                target["file_name"],
-                            )
+                            if not target['file_id']:
+                                target=_ar_create_report(svc,target,st.session_state['pw_output'])
+                                st.session_state['pw_target']=target
+                                st.session_state.pop('pw_drive_undo',None)
+                            else:
+                                st.session_state['pw_drive_undo']={'file_id':target['file_id'],'file_name':target['file_name'],'bytes':original}
+                                drive_upload(svc,target['file_id'],st.session_state['pw_output'],target['file_name'])
                             st.success(
                                 f"Saved {ps.get('sheet')} "
                                 f"{ps.get('weekLabel')} into "
@@ -30099,7 +29770,7 @@ def _render_arev_independent_tab():
 
             with drive_col:
                 if st.button(
-                    "Save Built Months to Existing Drive Report",
+                    "Save Built Months to Drive",
                     key="ar_save_snt_multi_drive",
                     type="primary",
                     use_container_width=True,
@@ -30122,6 +29793,7 @@ def _render_arev_independent_tab():
                         saved_months = st.session_state.get('ar_snt_multi_months', [])
                         if not saved_months:
                             raise ValueError("No built months are available to save.")
+                        if len({m.year for m in saved_months})!=1:raise ValueError('Select months within one year when saving an annual report.')
                         ref = max(saved_months)
                         reference_month = datetime.datetime(ref.year, ref.month, 1)
                         target, target_err = ancillary_find_drive_report(
@@ -30133,19 +29805,25 @@ def _render_arev_independent_tab():
                         if target_err or not target:
                             raise ValueError(target_err or "Ancillary Drive report not found.")
 
-                        original_bytes = drive_download(svc, target['file_id'])
-                        merged_bytes, inserted = ancillary_merge_snt_multi_months_into_existing(
-                            original_bytes,
-                            st.session_state.get('ar_snt_multi_generated', {}),
-                            saved_months,
-                            destination_name=target['file_name'],
-                        )
-                        st.session_state['ar_snt_multi_drive_undo'] = {
-                            'file_id': target['file_id'],
-                            'file_name': target['file_name'],
-                            'bytes': original_bytes,
-                        }
-                        drive_upload(svc, target['file_id'], merged_bytes, target['file_name'])
+                        if not target['file_id']:
+                            merged_bytes=st.session_state['ar_snt_multi_output']
+                            target=_ar_create_report(svc,target,merged_bytes)
+                            inserted=[m.strftime('%b').upper() for m in saved_months]
+                            st.session_state.pop('ar_snt_multi_drive_undo',None)
+                        else:
+                            original_bytes = drive_download(svc, target['file_id'])
+                            merged_bytes, inserted = ancillary_merge_snt_multi_months_into_existing(
+                                original_bytes,
+                                st.session_state.get('ar_snt_multi_generated', {}),
+                                saved_months,
+                                destination_name=target['file_name'],
+                            )
+                            st.session_state['ar_snt_multi_drive_undo'] = {
+                                'file_id': target['file_id'],
+                                'file_name': target['file_name'],
+                                'bytes': original_bytes,
+                            }
+                            drive_upload(svc, target['file_id'], merged_bytes, target['file_name'])
                         st.success(
                             f"Updated **{target['file_name']}** in **{target['folder_name']}** with {', '.join(inserted)}."
                         )
@@ -30901,6 +30579,10 @@ def _marg_merge_weekly_sheet(original_bytes, weekly_bytes, sheet_name):
     Old sheet XML, drawings, pivot caches and relationships are copied verbatim.
     New styles are appended so every existing style index remains valid.
     """
+    probe=openpyxl.load_workbook(io.BytesIO(original_bytes),read_only=True)
+    fresh=probe.sheetnames==['_AR_START'] and probe['_AR_START']['B1'].value=='AR_BLANK_WEEKLY'
+    probe.close()
+    if fresh:return weekly_bytes
     import xml.etree.ElementTree as ET
     M = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
     R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
@@ -31264,7 +30946,7 @@ def _render_margaritaville_weekly_tab():
             if source == 'Google Drive':
                 svc = get_drive_service()
                 target = _marg_weekly_drive_target(svc, report_month)
-                base = drive_download(svc, target['file_id'])
+                base = drive_download(svc,target['file_id']) if target['file_id'] else _ar_blank_weekly_workbook('margaritaville',report_month)
             else:
                 base = _ar_upload_bytes(reference)
             out, summary = margaritaville_build_weekly_update(
@@ -31306,26 +30988,32 @@ def _render_margaritaville_weekly_tab():
         if result['target'] and st.button('Save Weekly Update to Drive', key='marg_weekly_save', type='primary'):
             try:
                 svc, target = get_drive_service(), result['target']
-                version = _marg_weekly_drive_version(svc, target['file_id'])
-                live = drive_download(svc, target['file_id'])
-                rebased, save_summary = margaritaville_rebase_weekly_update(
-                    result['base'], live, report_month, slot, week_date,
-                    current, prior, messaging=messaging, month_end=slot == 5,
-                    all_statuses=all_statuses, stly_all_statuses=stly_all_statuses,
-                    stly_canary_file=prior_canary, manual_addons_file=manual_addons, manual_count_sales=manual_count_sales, history_full_month=history_full_month)
-                if _marg_weekly_drive_version(svc, target['file_id']) != version:
-                    raise ValueError('The workbook changed during saving. Rebuild before trying again.')
-                drive_upload(svc, target['file_id'], rebased, target['file_name'])
-                st.session_state['marg_weekly_undo'] = {'target': target, 'before': live,
-                                                      'afterHash': hashlib.sha256(rebased).digest()}
-                try:
-                    st.session_state['marg_weekly_undo']['afterVersion'] = _marg_weekly_drive_version(svc, target['file_id'])
-                except Exception:
-                    # The upload already succeeded. A failed optional undo
-                    # check must not report a failed save to the user.
-                    pass
-                st.success('Saved the selected weekly snapshot to the existing Drive report.')
-                st.session_state.pop('marg_weekly_result', None)
+                if not target['file_id']:
+                    _ar_create_report(svc,target,result['bytes'])
+                    st.session_state.pop('marg_weekly_undo',None)
+                    st.session_state.pop('marg_weekly_result',None)
+                    st.success('Created the annual ancillary workbook and populated the selected month in Drive.')
+                else:
+                    version = _marg_weekly_drive_version(svc, target['file_id'])
+                    live = drive_download(svc, target['file_id'])
+                    rebased, save_summary = margaritaville_rebase_weekly_update(
+                        result['base'], live, report_month, slot, week_date,
+                        current, prior, messaging=messaging, month_end=slot == 5,
+                        all_statuses=all_statuses, stly_all_statuses=stly_all_statuses,
+                        stly_canary_file=prior_canary, manual_addons_file=manual_addons, manual_count_sales=manual_count_sales, history_full_month=history_full_month)
+                    if _marg_weekly_drive_version(svc, target['file_id']) != version:
+                        raise ValueError('The workbook changed during saving. Rebuild before trying again.')
+                    drive_upload(svc, target['file_id'], rebased, target['file_name'])
+                    st.session_state['marg_weekly_undo'] = {'target': target, 'before': live,
+                                                          'afterHash': hashlib.sha256(rebased).digest()}
+                    try:
+                        st.session_state['marg_weekly_undo']['afterVersion'] = _marg_weekly_drive_version(svc, target['file_id'])
+                    except Exception:
+                        # The upload already succeeded. A failed optional undo
+                        # check must not report a failed save to the user.
+                        pass
+                    st.success('Saved the selected weekly snapshot to the existing Drive report.')
+                    st.session_state.pop('marg_weekly_result', None)
             except Exception as exc:
                 st.error(f'Could not save the weekly update: {exc}')
     if st.session_state.get('marg_weekly_undo') and st.button('Undo Last Margaritaville Save', key='marg_weekly_undo_btn'):
@@ -31558,7 +31246,7 @@ def _render_arev_status_brand_tab(brand, properties, *, use_oaky=False, use_nor1
 
 
         if st.button(
-            "Save Built Months to Existing Drive Report",
+            "Save Built Months to Drive",
             key=f"status_drive_save_{brand}",
             type="primary",
             use_container_width=True,
@@ -31608,6 +31296,7 @@ def _render_arev_status_brand_tab(brand, properties, *, use_oaky=False, use_nor1
                     )
 
                 drive_label, hotel_id = match
+                if len({m.year for m in status_months})!=1:raise ValueError('Select months within one year when saving an annual report.')
                 reference_month = datetime.datetime(
                     max(status_months).year,
                     max(status_months).month,
@@ -31622,25 +31311,30 @@ def _render_arev_status_brand_tab(brand, properties, *, use_oaky=False, use_nor1
                 if target_err or not target:
                     raise ValueError(target_err or "Ancillary Drive report not found.")
 
-                original_bytes = drive_download(svc, target["file_id"])
-                merged_bytes, inserted_tabs = ancillary_status_merge_month_sheets(
-                    original_bytes,
-                    st.session_state[output_key],
-                    destination_name=target["file_name"],
-                )
-
-                undo_key = f"status_drive_undo_{brand}"
-                st.session_state[undo_key] = {
-                    "file_id": target["file_id"],
-                    "file_name": target["file_name"],
-                    "bytes": original_bytes,
-                }
-                drive_upload(
-                    svc,
-                    target["file_id"],
-                    merged_bytes,
-                    target["file_name"],
-                )
+                if not target['file_id']:
+                    target=_ar_create_report(svc,target,st.session_state[output_key])
+                    inserted_tabs=[m.strftime('%b').upper() for m in status_months]
+                    st.session_state.pop(f'status_drive_undo_{brand}',None)
+                else:
+                    original_bytes = drive_download(svc, target["file_id"])
+                    merged_bytes, inserted_tabs = ancillary_status_merge_month_sheets(
+                        original_bytes,
+                        st.session_state[output_key],
+                        destination_name=target["file_name"],
+                    )
+    
+                    undo_key = f"status_drive_undo_{brand}"
+                    st.session_state[undo_key] = {
+                        "file_id": target["file_id"],
+                        "file_name": target["file_name"],
+                        "bytes": original_bytes,
+                    }
+                    drive_upload(
+                        svc,
+                        target["file_id"],
+                        merged_bytes,
+                        target["file_name"],
+                    )
                 st.success(
                     f"Updated **{target['file_name']}** in **{target['folder_name']}** "
                     f"with {', '.join(inserted_tabs)}."
