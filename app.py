@@ -5741,7 +5741,11 @@ def _rob_explicit_tracking_year(filename):
         match = re.search(r"\bROB\s+(20\d{2})\b", name)
     if match is None:
         match = re.match(r"^\s*(20\d{2})\s+(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\s*20\d{2}\s+ROB\b", name)
-    return int(match.group(1)) if match else None
+    if match:return int(match.group(1))
+    years=set(re.findall(r'(?<!\d)(20\d{2})(?!\d)',name))
+    reporting=set(re.findall(r'(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*[ _-]*(20\d{2})',name))
+    extra=years-reporting
+    return int(next(iter(extra))) if len(extra)==1 else None
 
 
 def _hilton_target_file_match(filename, report_month, next_year=False):
@@ -6624,6 +6628,11 @@ def _rob_load_verified_master(service, file_id, tracked_year):
         cached = _get_openpyxl_workbook_cached(service, file_id, data_only=True)
         actual = _rob_tracking_year(cached)
     if actual != int(tracked_year):
+        info=service.files().get(fileId=file_id,fields='name',supportsAllDrives=True).execute()
+        file_name=info.get('name','')
+        if 'MASTER' in file_name.upper() and 'ROB' in file_name.upper() and re.search(r'(?<!\d)'+str(tracked_year)+r'(?!\d)',file_name):
+            master=_rob_filename_year_copy(master,file_name,int(tracked_year))
+            if _rob_tracking_year(master)==int(tracked_year):return master
         raise ValueError(f'master E3={actual!r}, expected {tracked_year}')
     return master
 
@@ -6773,6 +6782,7 @@ def _set_rob_year_headers(wb, tracked_year):
     for col, year in zip(range(2, 6), years):
         if _rob_cell_is_writable(wk1, 3, col):
             wk1.cell(3, col).value = year
+            wk1.cell(3, col).number_format = "0"
 
     for sheet_name in ROB_SHEETS[1:]:
         if sheet_name not in wb.sheetnames:
@@ -6785,6 +6795,7 @@ def _set_rob_year_headers(wb, tracked_year):
             ws.cell(3, col).value = (
                 f"='{wk_one_name}'!{letter}3"
             )
+            ws.cell(3,col).number_format='0' 
 
 
 
@@ -9661,6 +9672,7 @@ def _rob_restore_existing_budget_from_master(service, hotel_id, tracked_year, wo
         if not master_id:
             raise ValueError(master_name)
         master = _get_openpyxl_workbook_cached(service, master_id, data_only=False)
+        master=_rob_filename_year_copy(master,master_name,tracked_year)
         actual_year = _rob_tracking_year(master)
         if actual_year is None:
             actual_year = _rob_tracking_year(_get_openpyxl_workbook_cached(service, master_id, data_only=True))
@@ -9742,6 +9754,137 @@ def _snt_validate_historical_rob(wb, historical_month, tracked_year=None):
         return True, None
     return False, (f'historical ROB has no dated {historical_month:%b %Y} '
                    f'week and E3={tracked!r}; source cannot be verified')
+
+
+def _rob_filename_year_copy(workbook,file_name,tracked_year,report_month=None):
+    """Treat a named reporting year as authoritative; never rewrite the Drive source."""
+    if workbook is None:return None
+    if not re.search(r'(?<!\d)'+str(tracked_year)+r'(?!\d)',str(file_name),re.I):return workbook
+    if report_month is not None and not _monthly_destination_matches_target(file_name,report_month.strftime('%b%Y'),report_month):return workbook
+    buffer=io.BytesIO();workbook.save(buffer)
+    normalized=openpyxl.load_workbook(io.BytesIO(buffer.getvalue()),data_only=False)
+    for name in ROB_SHEETS:
+        if name not in normalized.sheetnames:continue
+        for column,year in zip(range(2,6),range(tracked_year-3,tracked_year+1)):
+            _rob_set_value(normalized[name],3,column,year)
+            normalized[name].cell(3,column).number_format='0'
+    return normalized
+
+
+def _hilton_previous_setup_rob(service,hotel_id,hotel_name,target_month,force_refresh=False):
+    previous=(target_month-datetime.timedelta(days=1)).replace(day=1)
+    if target_month.month==1:
+        return resolve_next_year_rob_workbook(service,hotel_id,hotel_name,
+                    report_month=previous,tracked_year=target_month.year)
+    return _resolve_drive_workbook_session_cached(service,hotel_id,hotel_name,'ROB',previous,force_refresh=force_refresh)
+
+
+def _hilton_opening_setup_week(workbook,target_month):
+    if target_month.month!=1:return _hilton_previous_completed_week(workbook,target_month)
+    if _rob_tracking_year(workbook)!=target_month.year:return None
+    previous=(target_month-datetime.timedelta(days=1)).replace(day=1)
+    candidates=[]
+    for index,name in enumerate(ROB_SHEETS):
+        if name not in workbook.sheetnames:continue
+        ws=workbook[name];asof=_rob_valid_date(ws['E4'].value)
+        if asof is None or (asof.year,asof.month)!=(previous.year,previous.month):continue
+        labels=rob_month_blocks(ws).get(0,{})
+        values=[ws.cell(labels[m],5).value if labels.get(m) else None for m in ('revenue','room nights')]
+        if all(isinstance(value,(int,float)) and not isinstance(value,bool) for value in values):candidates.append((asof,index,name))
+    return max(candidates)[2] if candidates else None
+
+
+def _hilton_january_historical_sources(service,hotel_name,target_month,uploaded=None):
+    """January comparisons remain normal prior-year snapshots, separate from opening OTB."""
+    sources=[]
+    for offset in (0,1):
+        month=_month_offset(target_month.replace(year=target_month.year-1),offset)
+        if offset==0 and uploaded is not None:
+            raw=uploaded;name='Uploaded January historical ROB'
+            formulas=openpyxl.load_workbook(io.BytesIO(raw),data_only=False)
+            cached=openpyxl.load_workbook(io.BytesIO(raw),data_only=True)
+        else:
+            result=_hilton_find_confirmed_workbook(service,hotel_name,month,next_year=False)
+            if result is None:result=_hilton_find_normal_historical_anywhere(service,hotel_name,month)
+            if not result:
+                if offset:continue
+                raise ValueError(f'Normal {month:%b %Y} historical ROB was not found. Upload it in the optional historical reference field.')
+            name=result[1]
+            formulas=_get_openpyxl_workbook_cached(service,result[0],data_only=False)
+            cached=_get_openpyxl_workbook_cached(service,result[0],data_only=True)
+        if _rob_tracking_year(cached)!=target_month.year-1:
+            raise ValueError(f'{name} tracks {_rob_tracking_year(cached)}, expected {target_month.year-1}.')
+        _rob_restore_cached_history_dates(formulas,cached)
+        if not any((_rob_valid_date(formulas[n]['E4'].value) is not None and
+                    (_rob_valid_date(formulas[n]['E4'].value).year,_rob_valid_date(formulas[n]['E4'].value).month)==(month.year,month.month))
+                   for n in ROB_SHEETS if n in formulas.sheetnames):
+            if offset:continue
+            raise ValueError(f'{name} has no dated {month:%b %Y} historical snapshot.')
+        sources.append((name,formulas))
+    return sources
+
+
+def _hilton_initialize_january_rob(destination,previous,previous_formulas,target_month,completed_week,historical_sources):
+    """Start the new reporting year from its December next-year track, never December actuals."""
+    if target_month.month!=1:raise ValueError('January rollover requires a January target.')
+    if _rob_tracking_year(previous)!=target_month.year:raise ValueError('December source does not track the new reporting year.')
+    if completed_week!=_hilton_opening_setup_week(previous,target_month):raise ValueError('December opening snapshot is not the latest completed source.')
+    src=previous[completed_week];source_blocks=rob_month_blocks(src)
+    _set_rob_year_headers(destination,target_month.year)
+    mapping,notes=_rob_build_date_first_stly_map(destination,previous,target_month,historical_sources,
+                       previous_week=completed_week,strict_chronological=True)
+    if 'wk one' not in mapping:raise ValueError('No unused January historical snapshot follows the December comparison.')
+    for name in ROB_SHEETS:
+        if name not in destination.sheetnames:continue
+        dst=destination[name];blocks=rob_month_blocks(dst);dst['E4']=None
+        for col in (2,3,4):dst.cell(4,col).value=None
+        for mi,labels in blocks.items():
+            for metric in _ROB_BASE_METRIC_LABELS:
+                row=labels.get(metric)
+                if not row:continue
+                for col in (2,3,4,5):_rob_set_value(dst,row,col,None)
+                source_row=source_blocks.get(mi,{}).get(metric)
+                if name=='wk one' and source_row:
+                    value=src.cell(source_row,5).value
+                    _rob_set_value(dst,row,5,value if not is_formula(value) and not is_datelike(value) else None)
+            for metric in (*_ROB_SECONDARY_METRIC_LABELS,'perm rms sold','perm rm rev'):
+                row=labels.get(metric);source_row=source_blocks.get(mi,{}).get(metric)
+                if row:
+                    for col in (7,8):_rob_set_value(dst,row,col,None)
+                    if name=='wk one' and source_row:
+                        value=src.cell(source_row,7).value
+                        _rob_set_value(dst,row,7,value if not is_formula(value) and not is_datelike(value) else None)
+        if name not in mapping:continue
+        historical=mapping[name]['worksheet'];historical_blocks=rob_month_blocks(historical)
+        for source_col,dest_col in ((3,2),(4,3),(5,4)):
+            try:year=int(float(historical.cell(3,source_col).value))
+            except (TypeError,ValueError):year=None
+            if year!=target_month.year-(5-dest_col):raise ValueError(f'{name}: historical year headings do not match the destination.')
+            _rob_set_value(dst,4,dest_col,_rob_valid_date(historical.cell(4,source_col).value),number_format='mm/dd/yyyy')
+        for mi,labels in blocks.items():
+            for metric in _ROB_BASE_METRIC_LABELS:
+                row=labels.get(metric);source_row=historical_blocks.get(mi,{}).get(metric)
+                if not row or not source_row:continue
+                for source_col,dest_col in ((3,2),(4,3),(5,4)):
+                    value=historical.cell(source_row,source_col).value
+                    _rob_set_value(dst,row,dest_col,_rob_formula_for_destination(value,historical,source_row,source_col,dst,row,dest_col))
+        _rob_copy_matched_week_stly_gnpu(historical,dst)
+        if name=='wk one':_rob_copy_week_one_stly_perm_npu(historical,dst)
+    # Budget values, formulas, blanks and styles come from the 2027-track
+    # December workbook; no 2026-track budget cells are consulted.
+    _rob_restore_master_budget(previous_formulas,destination)
+    error=_fill_rob_prev_table(destination['wk one'],previous,previous_formulas,target_month,
+               tracked_year=target_month.year,prefer_asof_marker=True,source_week_override=completed_week)
+    if error:raise ValueError(error)
+    _rob_finalize_month_date_chains(destination)
+    apply_rob_pickup_wow_formulas(destination,target_month.year)
+    first=destination['wk one'];first_blocks=rob_month_blocks(first)
+    for metric in ('revenue','room nights'):
+        row=first_blocks.get(0,{}).get(metric);source_row=source_blocks.get(0,{}).get(metric)
+        if not row or not source_row or first.cell(row,5).value!=src.cell(source_row,5).value:
+            raise ValueError(f'January opening {metric} does not match the December new-year track.')
+    return [f'January {target_month.year} opening inputs and budgets: {completed_week} of the December {target_month.year-1} ROB tracking {target_month.year}.',
+            'Prior-year comparisons use separate dated January historical snapshots; future current-year weeks remain blank.']+notes
 
 
 def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: datetime.date, progress_callback=None, hilton_mode=False, snt_mode=False, normal_historical_upload=None):
@@ -9843,16 +9986,14 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
     ):
         existing_id, existing_name = None, None
 
-    # Normal Hilton monthly setup must use the prior month's *same-year*
-    # ROB, never the dedicated next-year historical ROB (e.g. a workbook
-    # named "2026 NOV2025 ROB" is not a November 2026 source).
-    # Validate this before creating a Drive copy, so a missing October close
-    # cannot leave an unfinished November workbook behind.
+    # The previous reporting month must track the destination revenue year.
+    # January uses December's dedicated new-year track (2027 ROB DEC2026);
+    # later months use the normal same-year prior-month ROB. Validate before
+    # copying a master so missing sources cannot leave an unfinished file.
+    _january_history=None
     if hilton_mode and not (existing_id and "master" not in existing_name.lower()):
         _prev = (target_month - datetime.timedelta(days=1)).replace(day=1)
-        _result, _error = _resolve_drive_workbook_session_cached(
-            service, hotel_id, hotel_name, "ROB", _prev, force_refresh=True,
-        )
+        _result, _error = _hilton_previous_setup_rob(service,hotel_id,hotel_name,target_month,force_refresh=True)
         if not _result:
             return (None, f"Hilton {target_month:%b %Y} monthly setup stopped: "
                     f"previous normal ROB {_prev:%b %Y} missing: {_error}", None, None)
@@ -9860,7 +10001,8 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
             _source_wb = _get_openpyxl_workbook_cached(
                 service, _result[0], data_only=True,
             )
-            _source_week = _hilton_previous_completed_week(_source_wb, target_month)
+            _source_wb=_rob_filename_year_copy(_source_wb,_result[1],target_month.year,_prev)
+            _source_week = _hilton_opening_setup_week(_source_wb, target_month)
             if _source_week is None:
                 raise ValueError("no dated and populated final reporting week")
             _tracked = _source_wb[_source_week]['E3'].value
@@ -9868,9 +10010,11 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
                 raise ValueError(
                     f"tracked year E3={_tracked!r}, expected {target_month.year}"
                 )
+            if target_month.month==1:
+                _january_history=_hilton_january_historical_sources(service,hotel_name,target_month,normal_historical_upload)
         except Exception as _exc:
             return (None, f"Hilton {target_month:%b %Y} monthly setup stopped: "
-                    f"invalid previous normal ROB: {_exc}", None, None)
+                    + (f"January rollover source invalid: {_exc}" if target_month.month==1 else f"invalid previous normal ROB: {_exc}"), None, None)
 
     # For a new SNT month, validate required upstream ROBs BEFORE copying a
     # master into Drive. The post-load validation below remains in place for
@@ -10071,7 +10215,8 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
     prev_result, prev_err = (
         _resolve_snt_normal_rob(service, hotel_id, hotel_name, prev_month_dt)
         if snt_mode and not hilton_mode else
-        _resolve_drive_workbook_session_cached(service, hotel_id, hotel_name, "ROB", prev_month_dt)
+        (_hilton_previous_setup_rob(service,hotel_id,hotel_name,target_month) if hilton_mode else
+         _resolve_drive_workbook_session_cached(service, hotel_id, hotel_name, "ROB", prev_month_dt))
     )
     prev_wb = None
     prev_wb_formulas = None
@@ -10093,6 +10238,10 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
     else:
         warnings.append(f"Prev month ({prev_month_dt.strftime('%b %Y')}) not found: {prev_err}")
 
+    if hilton_mode and prev_wb is not None and prev_result:
+        prev_wb=_rob_filename_year_copy(prev_wb,prev_result[1],target_month.year,prev_month_dt)
+        prev_wb_formulas=_rob_filename_year_copy(prev_wb_formulas,prev_result[1],target_month.year,prev_month_dt)
+
     # Normal reporting-year isolation. The previous-month current-year file
     # must have the same tracked year as the destination. Never import live
     # E-column totals from a 2027 ROB into a 2026 ROB, even if the name/folder
@@ -10110,14 +10259,33 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
                     f"E3={_prev_year!r}; normal {target_month.year} ROB must use "
                     f"E3={target_month.year}. No upload performed.", None, None)
 
-    if not is_fresh_copy:
+    if not is_fresh_copy and not (hilton_mode and target_month.month==1):
         try:
             _rob_restore_existing_budget_from_master(service, hotel_id, target_month.year, new_wb, warnings)
         except ValueError as exc:
             return None, f'ROB setup not uploaded: {exc}', None, None
 
-    # 2026/current-year Hilton monthly creation is an independent workflow.
-    # The 2027 builder uses separate historical seed logic and is untouched.
+    if hilton_mode and target_month.month==1:
+        try:
+            _latest=_hilton_opening_setup_week(prev_wb,target_month)
+            if _latest is None:raise ValueError('No dated December new-year-track snapshot with January Revenue and Room Nights was found.')
+            if _january_history is None:
+                _january_history=_hilton_january_historical_sources(service,hotel_name,target_month,normal_historical_upload)
+            warnings.extend(_hilton_initialize_january_rob(new_wb,prev_wb,prev_wb_formulas,target_month,_latest,_january_history))
+            strip_tables(new_wb)
+            _out=io.BytesIO();new_wb.save(_out)
+            _verify=openpyxl.load_workbook(io.BytesIO(_out.getvalue()),data_only=False)
+            if _rob_tracking_year(_verify)!=target_month.year:raise ValueError('Saved January workbook has the wrong tracking year.')
+            for _name in ROB_SHEETS:
+                if _name in _verify.sheetnames and _verify[_name]['E4'].value is not None:raise ValueError('An unreported January week has a stale current-year date.')
+            drive_upload(service,new_file_id,_out.getvalue(),new_file_name)
+            _emit_rob_setup_progress(progress_callback,1.0,'January Hilton ROB setup complete.')
+            return new_file_name,'; '.join(warnings),new_file_id,new_wb_bytes
+        except Exception as exc:
+            return None,f'Hilton January rollover not uploaded: {exc}',None,None
+
+    # Other Hilton months retain the existing same-year rollover path.
+    # January's year-boundary opening setup is handled separately above.
     if hilton_mode:
         _latest = _hilton_previous_completed_week(prev_wb, target_month)
         if _latest is None:
@@ -10938,8 +11106,9 @@ def resolve_next_year_rob_workbook(
         n = str(f.get("name", "")).upper()
         if "MASTER" in n or "ROB" not in n:
             continue
-        if str(tracked_year) not in n:
+        if not re.search(r'(?<!\d)'+str(tracked_year)+r'(?!\d)',n):
             continue
+        if not _monthly_destination_matches_target(n,month_name,report_month):continue
         candidates.append(f)
 
     if not candidates:
