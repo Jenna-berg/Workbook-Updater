@@ -13624,6 +13624,1056 @@ _ANNUAL_EXCEL_MIMES = {
 }
 
 
+# Label-driven ROB audit rules. No arbitrary Python or unrestricted prompt execution.
+def _annual_audit_label(value):
+    text=re.sub(r'[^a-z0-9]+',' ',str(value or '').lower()).strip()
+    aliases={
+        'rooms sold':'room nights','rms sold':'room nights','total rooms sold':'room nights','rooms occupied':'room nights',
+        'room revenue':'revenue','total room revenue':'revenue','total revenue':'revenue','rm rev':'revenue',
+        'group rooms sold':'group rms sold','group room nights':'group rms sold','group revenue':'group rm rev','group room revenue':'group rm rev',
+        'permanent rooms sold':'perm rms sold','perm room nights':'perm rms sold','permanent room nights':'perm rms sold',
+        'permanent revenue':'perm rm rev','permanent room revenue':'perm rm rev','perm revenue':'perm rm rev',
+        'average daily rate':'adr','group adr':'group rm adr','permanent adr':'perm adr',
+        'pickup week over week':'pickup wow','pick up wow':'pickup wow','week over week pickup':'pickup wow',
+    }
+    return aliases.get(text,text)
+
+
+def _annual_audit_blocks(ws):
+    month_names={name.casefold():i for i in range(1,13) for name in (calendar.month_name[i],calendar.month_abbr[i])}
+    choices=[]
+    max_row=min(ws.max_row,500)
+    for col in range(1,min(ws.max_column,6)+1):
+        starts=[]
+        for row in range(1,max_row+1):
+            label=str(ws.cell(row,col).value or '').strip().casefold()
+            if label in month_names:starts.append((row,month_names[label]))
+        score=len(set(month for _,month in starts))
+        if score>=2:choices.append((score,col,starts))
+    if not choices:raise ValueError('No monthly ROB table was found by month names.')
+    choices.sort(reverse=True)
+    if len(choices)>1 and choices[0][0]==choices[1][0]:raise ValueError('Multiple month-label columns match; table location is ambiguous.')
+    _,label_col,starts=choices[0];out={}
+    for index,(row,month) in enumerate(starts):
+        if month in out:raise ValueError(f'Duplicate {calendar.month_name[month]} table headings.')
+        end=starts[index+1][0] if index+1<len(starts) else min(max_row+1,row+(starts[index][0]-starts[index-1][0] if index else 25))
+        labels={}
+        for r in range(row+1,end):
+            label=_annual_audit_label(ws.cell(r,label_col).value)
+            if label:labels.setdefault(label,[]).append(r)
+        out[month]={'header':row,'labels':labels,'label_col':label_col}
+    return out
+
+
+def _annual_audit_weeks(wb):
+    words={'one':1,'two':2,'three':3,'four':4,'five':5,'six':6}
+    result={}
+    for name in wb.sheetnames:
+        match=re.fullmatch(r'(?:wk|week)\s*(one|two|three|four|five|six|[1-6])',_annual_audit_label(name))
+        if not match:continue
+        number=words.get(match.group(1)) or int(match.group(1))
+        if number in result:raise ValueError(f'Multiple tabs represent Week {number}.')
+        result[number]=name
+    if not result:raise ValueError('No ROB week tabs were recognized.')
+    return result
+
+
+def _annual_audit_header_value(wb,ws,row,col,seen=None):
+    seen=set(seen or ())
+    key=(ws.title,row,col)
+    if key in seen or len(seen)>12:return None
+    seen.add(key);cell=ws.cell(row,col)
+    if isinstance(cell,openpyxl.cell.cell.MergedCell):
+        for merged in ws.merged_cells.ranges:
+            if cell.coordinate in merged:return _annual_audit_header_value(wb,ws,merged.min_row,merged.min_col,seen)
+    value=cell.value
+    if not is_formula(value):return value
+    joined=re.fullmatch(r'=\s*(\$?[A-Z]+\$?\d+)\s*&\s*"((?:[^"]|"")*)"',value,re.I)
+    if joined:
+        ref=ws[joined.group(1).replace('$','')]
+        resolved=_annual_audit_header_value(wb,ws,ref.row,ref.column,seen)
+        if resolved is None:return None
+        if isinstance(resolved,float) and resolved.is_integer():resolved=int(resolved)
+        return str(resolved)+joined.group(2).replace('""','"')
+    match=re.fullmatch(r"=\s*(?:(?:'([^']+)'|([^'!]+))!)?\$?([A-Z]+)\$?(\d+)\s*(?:([+-])\s*(\d+))?",value,re.I)
+    if not match:return None
+    sheet=match.group(1) or match.group(2) or ws.title
+    if sheet not in wb.sheetnames:return None
+    resolved=_annual_audit_header_value(wb,wb[sheet],int(match.group(4)),column_index_from_string(match.group(3)),seen)
+    if match.group(5):
+        try:resolved=float(resolved)+(1 if match.group(5)=='+' else -1)*int(match.group(6))
+        except (TypeError,ValueError):return None
+    return resolved
+
+
+def _annual_audit_columns(wb,ws):
+    max_col=min(ws.max_column,60);rows=[]
+    main_label=next(iter(_annual_audit_blocks(ws).values()))['label_col']
+    for row in range(1,min(ws.max_row,16)+1):
+        found={}
+        for col in range(1,max_col+1):
+            value=_annual_audit_header_value(wb,ws,row,col)
+            try:year=int(str(value).split('.')[0])
+            except (TypeError,ValueError):continue
+            text=' '.join(str(ws.cell(r,col).value or '') for r in range(max(1,row-2),row+1)).lower()
+            if any(word in text for word in ('budget','month end','month-end')):continue
+            if 2000<=year<=2100:found[col]=year
+        runs=[]
+        for col in sorted(found):
+            if not runs or col!=max(runs[-1])+1:runs.append({})
+            runs[-1][col]=found[col]
+        for run in runs:
+            if len(set(run.values()))>=2 and min(run)>main_label:
+                rows.append((min(run)-main_label-1,-len(set(run.values())),row,run))
+    if not rows:raise ValueError('Revenue-year column headers could not be resolved.')
+    rows.sort(key=lambda item:item[:3]);return rows[0][3]
+
+
+def _annual_audit_header_column(wb,ws,heading):
+    wanted=_annual_audit_label(heading);matches=[]
+    if not wanted:raise ValueError('A column heading is required.')
+    for col in range(1,min(ws.max_column,60)+1):
+        values=[str(_annual_audit_header_value(wb,ws,r,col) or '') for r in range(1,min(ws.max_row,8)+1)]
+        texts=[_annual_audit_label(value) for value in values]
+        texts += [_annual_audit_label(' '.join(values[r:r+3])) for r in range(len(values))]
+        if any(text==wanted or (' '+wanted+' ') in (' '+text+' ') for text in texts):matches.append(col)
+    if len(matches)!=1:raise ValueError(f'Column heading {heading!r} matched {len(matches)} columns; no column was guessed.')
+    return matches[0]
+
+
+def _annual_audit_expression(expression):
+    from openpyxl.formula import Tokenizer
+    expression=str(expression or '').strip().lstrip('=')
+    refs=[]
+    def token(match):refs.append(match.group(1));return '_ARREF'+str(len(refs)-1)
+    probe=re.sub(r'\{([^{}]+)\}',token,expression)
+    if not refs or '{' in probe or '}' in probe:raise ValueError('Use labelled references such as {Revenue} and {Room Nights}.')
+    allowed={'SUM','AVERAGE','MIN','MAX','IFERROR','IF','AND','OR','NOT','ABS','ROUND','COUNT','COUNTA'}
+    try:tokens=Tokenizer('='+probe).items
+    except Exception as exc:raise ValueError('The labelled formula is not valid Excel syntax.') from exc
+    stack=[]
+    for item in tokens:
+        if item.type in ('FUNC','PAREN'):
+            if item.subtype=='OPEN':stack.append(item.type)
+            elif item.subtype=='CLOSE':
+                if not stack or stack.pop()!=item.type:raise ValueError('Unbalanced formula parentheses.')
+        if item.type=='OPERAND' and item.subtype=='ERROR':raise ValueError('An Excel error literal is not a formula input.')
+        if item.type=='FUNC' and item.subtype=='OPEN' and item.value[:-1].upper() not in allowed:raise ValueError('Unsupported formula function: '+item.value[:-1])
+        if item.type=='OPERAND' and item.subtype=='RANGE' and item.value not in {'_ARREF'+str(i) for i in range(len(refs))}:raise ValueError('Use labels inside braces rather than cell addresses or external references.')
+        if item.type in ('ARRAY','OP_POST','OPERATOR-POSTFIX'):raise ValueError('Array and spill expressions are not supported by cell rules.')
+    if stack or not tokens or tokens[-1].type in ('OP_IN','OP_PRE','OPERATOR-INFIX','OPERATOR-PREFIX','SEP'):raise ValueError('The formula is incomplete.')
+    if any(word in probe for word in ('[',']','!')):raise ValueError('External references must not appear in a rule expression.')
+    return expression,refs
+
+
+def _annual_audit_preset(instruction):
+    text=re.split(r'\b(?:should|must|equals?|is|needs?|to)\b',_annual_audit_label(instruction),maxsplit=1)[0]
+    if 'pickup' in text or 'pick up' in text:return 'pickup wow','{Revenue} - {Revenue|previous week}'
+    if ('adr' in text or 'average daily rate' in text) and ('perm' in text or 'permanent' in text):return 'perm adr','IFERROR({Perm Rm Rev} / {Perm Rms Sold},0)'
+    if ('adr' in text or 'average daily rate' in text) and 'group' in text:return 'group rm adr','IFERROR({Group Rm Rev} / {Group Rms Sold},0)'
+    if 'adr' in text or 'average daily rate' in text:return 'adr','IFERROR({Revenue} / {Room Nights},0)'
+    raise ValueError('Choose a rule template or enter the target row and labelled calculation below. This instruction was not interpreted automatically.')
+
+
+def _annual_audit_rule(rule):
+    out=dict(rule);out['target']=_annual_audit_label(out.get('target'))
+    out['section']=out.get('section','monthly')
+    if out['section'] not in ('monthly','total','group_total','npu','adjusted','comparison'):raise ValueError('Unknown ROB table section.')
+    if not out['target']:raise ValueError('Specify the target row label.')
+    out['expression'],_= _annual_audit_expression(out.get('expression'))
+    if out.get('column_mode','tracked') not in ('tracked','all_years','year','header'):raise ValueError('Unknown column selection.')
+    out['months']=[int(m) for m in out.get('months',range(1,13))]
+    out['weeks']=[int(w) for w in out.get('weeks',range(1,7))]
+    if not out['months'] or any(m not in range(1,13) for m in out['months']):raise ValueError('Select valid reporting months.')
+    if not out['weeks'] or any(w not in range(1,7) for w in out['weeks']):raise ValueError('Select valid ROB weeks.')
+    return out
+
+
+def _annual_audit_formula_key(value,sheet):
+    if not is_formula(value):return None
+    text=re.sub(r'\s+','',str(value)).upper().replace('$','').lstrip('=')
+    text=text.replace("'"+sheet.upper().replace("'","''")+"'!",'').replace(sheet.upper()+'!','')
+    # Keep existing harmless SUM/IFERROR wrappers when their calculation matches.
+    while True:
+        previous=text
+        match=re.fullmatch(r'IFERROR\((.*),(?:0|0\.0|"")\)',text)
+        if match:
+            body=match.group(1);depth=0;valid=True
+            for char in body:
+                depth+=1 if char=='(' else -1 if char==')' else 0
+                if depth<0:valid=False
+            if valid and depth==0:text=body
+        if text.startswith('SUM(') and text.endswith(')') and ',' not in text[4:-1]:text=text[4:-1]
+        text=re.sub(r'\(([A-Z]+\d+)\)',r'\1',text)
+        if text==previous:break
+    return text
+
+
+def _annual_audit_previous_ref(wb,ws,month,year):
+    # Locate the hidden baseline table by its own title, month labels and year headings.
+    hits=[]
+    for row in ws.iter_rows(min_row=1,max_row=min(ws.max_row,100),max_col=min(ws.max_column,70)):
+        for cell in row:
+            label=str(cell.value or '').lower()
+            if 'week 1 previous' in label or ('calculation only' in label and 'week' in label):hits.append((cell.row,cell.column))
+    if len(hits)!=1:raise ValueError('Week 1 Previous table was not uniquely identified.')
+    hr,hc=hits[0];matches=[]
+    for col in range(max(1,hc-5),min(ws.max_column,hc+10)+1):
+        month_rows=[r for r in range(hr+1,min(ws.max_row,hr+40)+1) if str(ws.cell(r,col).value or '').strip().lower() in (calendar.month_abbr[month].lower(),calendar.month_name[month].lower())]
+        if len(month_rows)!=1:continue
+        for yr in range(hr,min(ws.max_row,hr+10)+1):
+            for yc in range(col+1,min(ws.max_column,col+8)+1):
+                if _annual_audit_header_value(wb,ws,yr,yc)==year:matches.append(ws.cell(month_rows[0],yc).coordinate)
+    matches=list(dict.fromkeys(matches))
+    if len(matches)!=1:raise ValueError(f'Week 1 Previous {calendar.month_abbr[month]} / {year} was not uniquely identified.')
+    return matches[0]
+
+
+def _annual_audit_resolve(wb,ws,month,col,token,weeks,blocks):
+    parts=[part.strip() for part in token.split('|')];label=_annual_audit_label(parts.pop(0));source=ws;source_month=month;source_col=col
+    previous=False
+    for part in parts:
+        normalized=_annual_audit_label(part)
+        if normalized=='previous week':previous=True
+        elif normalized=='same week':continue
+        elif normalized in ('previous year','stly','tracked year'):
+            years=_annual_audit_columns(wb,source);base=years.get(source_col,max(years.values()))
+            wanted=max(years.values()) if normalized=='tracked year' else base-1
+            candidates=[c for c,y in years.items() if y==wanted]
+            if len(candidates)!=1:raise ValueError('Reference year is missing or ambiguous: '+part)
+            source_col=candidates[0]
+        elif re.fullmatch(r'20\d{2}',part):
+            candidates=[c for c,y in _annual_audit_columns(wb,source).items() if y==int(part)]
+            if len(candidates)!=1:raise ValueError('Reference year is missing or ambiguous: '+part)
+            source_col=candidates[0]
+        elif normalized.startswith('header '):source_col=_annual_audit_header_column(wb,source,part[7:])
+        elif normalized in [calendar.month_abbr[m].lower() for m in range(1,13)]+[calendar.month_name[m].lower() for m in range(1,13)]:
+            source_month=next(m for m in range(1,13) if normalized in (calendar.month_abbr[m].lower(),calendar.month_name[m].lower()))
+        else:raise ValueError('Unknown labelled-reference qualifier: '+part)
+    if previous:
+        number=next(k for k,v in weeks.items() if v==ws.title)
+        year=_annual_audit_columns(wb,ws).get(source_col)
+        if year is None:raise ValueError('Previous-week references require a revenue-year column.')
+        if number==1:
+            if label!='revenue':raise ValueError('Week 1 Previous supports Revenue baselines; other Week 1 metrics need an explicit rule.')
+            return _annual_audit_previous_ref(wb,ws,source_month,year)
+        if number-1 not in weeks:raise ValueError('The immediately preceding week tab is missing.')
+        source=wb[weeks[number-1]]
+        years=[c for c,y in _annual_audit_columns(wb,source).items() if y==year]
+        if len(years)!=1:raise ValueError('The previous week has no unique matching year.')
+        source_col=years[0]
+    source_blocks=blocks.setdefault(source.title,_annual_audit_blocks(source))
+    rows=source_blocks.get(source_month,{}).get('labels',{}).get(label,[])
+    if len(rows)!=1:raise ValueError(f'{source.title}: {calendar.month_abbr[source_month]} / {label} matched {len(rows)} rows.')
+    cell=source.cell(rows[0],source_col)
+    if isinstance(cell,openpyxl.cell.cell.MergedCell):raise ValueError('Reference points inside a merged cell.')
+    return cell.coordinate if source.title==ws.title else "'"+source.title.replace("'","''")+"'!"+cell.coordinate
+
+
+def _annual_audit_formula_storage(raw,wb):
+    from xml.etree import ElementTree as ET
+    main='{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+    rel='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
+    import posixpath
+    result={}
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        book=ET.fromstring(z.read('xl/workbook.xml'));rels=ET.fromstring(z.read('xl/_rels/workbook.xml.rels'))
+        paths={item.attrib['Id']:posixpath.normpath(posixpath.join('xl',item.attrib['Target'])) if not item.attrib['Target'].startswith('/') else item.attrib['Target'].lstrip('/') for item in rels}
+        for sheet in book.find(main+'sheets'):
+            path=paths[sheet.attrib[rel+'id']];ranges=[];direct=set();shared={};shared_groups={}
+            xmlcells=list(ET.fromstring(z.read(path)).iter(main+'c'))
+            for cell in xmlcells:
+                formula=cell.find(main+'f')
+                if formula is not None and formula.attrib.get('t') in ('shared','array','dataTable'):
+                    direct.add(cell.attrib['r'])
+                    if formula.attrib.get('ref'):ranges.append(openpyxl.utils.range_boundaries(formula.attrib['ref']))
+                    if formula.attrib.get('t')=='shared':
+                        group=shared_groups.setdefault(formula.attrib.get('si'),{'members':[],'ref':None,'masters':0})
+                        group['members'].append(cell.attrib['r'])
+                        if formula.attrib.get('ref'):group['ref']=formula.attrib['ref'];group['masters']+=1
+            for group in shared_groups.values():
+                if not group['ref'] or group['masters']!=1:continue
+                try:
+                    c1,r1,c2,r2=openpyxl.utils.range_boundaries(group['ref'])
+                    expected={get_column_letter(c)+str(r) for r in range(r1,r2+1) for c in range(c1,c2+1)}
+                    if len(expected)>2500 or expected!=set(group['members']):continue
+                except (TypeError,ValueError):continue
+                for coordinate in expected:shared[coordinate]=sorted(expected)
+            result[sheet.attrib['name']]={'path':path,'protected':direct,'ranges':ranges,'shared':shared}
+    return result
+
+
+def _annual_audit_cycles(wb,changes):
+    from openpyxl.formula import Tokenizer
+    pending={(c['sheet'],c['cell']):c['new'] for c in changes}
+    errors={}
+    def visit(key,path,seen):
+        if key in path:raise ValueError('The proposed formula creates or depends on a circular reference.')
+        if key in seen:return
+        if len(path)>80 or len(seen)>2500:raise ValueError('Formula dependency chain is too large for an automatic cell repair.')
+        seen.add(key)
+        sheet,coordinate=key
+        value=pending.get(key,wb[sheet][coordinate].value)
+        if not is_formula(value):return
+        for token in Tokenizer(value).items:
+            if token.type!='OPERAND' or token.subtype!='RANGE':continue
+            ref=token.value.replace('$','');other=sheet
+            if '!' in ref:
+                other,ref=ref.rsplit('!',1);other=other.strip("'").replace("''", "'")
+            if other not in wb.sheetnames or '[' in other:continue
+            if not re.fullmatch(r'[A-Za-z]+\d+(?::[A-Za-z]+\d+)?',ref):continue
+            c1,r1,c2,r2=openpyxl.utils.range_boundaries(ref)
+            if (c2-c1+1)*(r2-r1+1)>2500:raise ValueError('Formula dependency range is too large for automatic repair.')
+            for row in range(r1,r2+1):
+                for col in range(c1,c2+1):visit((other,get_column_letter(col)+str(row)),path|{key},seen)
+    for key in pending:
+        try:visit(key,set(),set())
+        except (ValueError,KeyError) as exc:errors[key]=str(exc)
+    return errors
+
+
+def _annual_audit_footer_table(wb,ws,section,year):
+    """Resolve footer tables by their section headings and metric labels."""
+    blocks=_annual_audit_blocks(ws);main=min(b['header'] for b in blocks.values());years=_annual_audit_columns(wb,ws)
+    headings={_annual_audit_label(_annual_audit_header_value(wb,ws,main,c)):c for c in range(1,min(ws.max_column,30)+1) if _annual_audit_header_value(wb,ws,main,c) is not None}
+    _,concepts=_annual_reference_keys(ws)
+    if section in ('total','group_total'):
+        key='total' if section=='total' else 'total group'
+        rows={metric:concepts[('summary',key,metric)] for metric in ('revenue','room nights','adr') if ('summary',key,metric) in concepts}
+        if len(rows)!=3:raise ValueError('Annual total metric labels are missing or ambiguous.')
+        return {'rows':rows,'years':years,'headings':headings}
+    labels={'npu':('groups npu',),'adjusted':('total ytd minus groups npu',),
+            'comparison':('current vs budget w npu groups','current vs budget w o npu groups','current vs budget without npu groups')}
+    if section not in labels:raise ValueError('Unknown footer section.')
+    matches=[(cell.row,cell.column) for row in ws.iter_rows(max_row=min(ws.max_row,350),max_col=min(ws.max_column,30)) for cell in row if _annual_audit_label(cell.value) in labels[section]]
+    if len(matches)!=1:raise ValueError('Footer section heading is missing or ambiguous: '+section)
+    r,c=matches[0];rows={metric:r+i for i,metric in enumerate(('revenue','room nights','adr'),2)}
+    local={_annual_audit_label(_annual_audit_header_value(wb,ws,r+1,col)):col for col in (c,c+1)}
+    return {'rows':rows,'years':{} if section=='comparison' else {c:year,c+1:year-1},'headings':local}
+
+
+def _annual_audit_footer_rule_plan(wb,raw,name,rule,year,storage):
+    rows=[];changes=[];section=rule['section']
+    aliases={'annual totals':'total','annual group totals':'group_total','groups npu totals':'npu','adjusted totals':'adjusted','npu comparisons':'comparison',
+             'total':'total','group total':'group_total','npu':'npu','adjusted':'adjusted','comparison':'comparison'}
+    def columns(table,mode,heading='',wanted=year):
+        if mode=='header':out=[c for h,c in table['headings'].items() if h==_annual_audit_label(heading)]
+        elif mode=='all_years':out=list(table['years'])
+        else:out=[c for c,y in table['years'].items() if y==wanted]
+        if not out or (mode!='all_years' and len(out)!=1):raise ValueError('Footer column heading/year is missing or ambiguous.')
+        return out
+    for week,sheet in _annual_audit_weeks(wb).items():
+        if week not in rule['weeks']:continue
+        ws=wb[sheet];entry={'Rule':rule.get('name','Footer formula'),'Sheet':sheet,'Month':'Footer','Cell':'','Current':'','Proposed':'','Status':'Needs review','Reason':''}
+        try:
+            table=_annual_audit_footer_table(wb,ws,section,year)
+            if rule['target'] not in table['rows']:raise ValueError('Use Revenue, Room Nights or ADR for a footer metric row.')
+            for col in columns(table,rule.get('column_mode','tracked'),rule.get('heading',''),int(rule.get('year',year)) if rule.get('column_mode')=='year' else year):
+                target=ws.cell(table['rows'][rule['target']],col);item=dict(entry,Cell=target.coordinate,Current=str(target.value) if target.value is not None else '')
+                try:
+                    def resolve(match):
+                        parts=[p.strip() for p in match.group(1).split('|')];metric=_annual_audit_label(parts.pop(0));source_section=section;selection=None
+                        for qualifier in parts:
+                            label=_annual_audit_label(qualifier)
+                            if label in aliases:source_section=aliases[label]
+                            elif label in ('tracked year','previous year','stly') or re.fullmatch(r'20\d{2}',label) or label.startswith('header '):selection=qualifier
+                            else:raise ValueError('Unsupported footer reference qualifier: '+qualifier)
+                        source=_annual_audit_footer_table(wb,ws,source_section,year)
+                        if metric not in source['rows']:raise ValueError('Footer reference metric is missing: '+metric)
+                        if selection:
+                            label=_annual_audit_label(selection)
+                            if label.startswith('header '):source_col=columns(source,'header',selection[7:])[0]
+                            else:
+                                wanted=int(label) if label.isdigit() else year-1 if label in ('previous year','stly') else year
+                                source_col=columns(source,'year',wanted=wanted)[0]
+                        elif source_section==section:source_col=col
+                        else:raise ValueError('Select a year or header when referencing another footer table.')
+                        return ws.cell(source['rows'][metric],source_col).coordinate
+                    proposed='='+re.sub(r'\{([^{}]+)\}',resolve,rule['expression']);item['Proposed']=proposed
+                    store=storage[sheet];protected=target.coordinate not in store.get('shared',{}) and (target.coordinate in store['protected'] or any(c1<=col<=c2 and r1<=target.row<=r2 for c1,r1,c2,r2 in store['ranges']))
+                    if isinstance(target,openpyxl.cell.cell.MergedCell) or protected:raise ValueError('Merged/array/table formula needs full-range review.')
+                    if _annual_audit_formula_key(target.value,sheet)==_annual_audit_formula_key(proposed,sheet):item['Status']='Correct'
+                    elif target.value not in (None,'') and not is_formula(target.value) and not rule.get('replace_values'):item['Status']='Manual value — retained'
+                    else:
+                        item['Status']='Fix proposed';changes.append({'sheet':sheet,'cell':target.coordinate,'old':target.value,'new':proposed,'kind':'footer_rule'})
+                except (ValueError,KeyError) as exc:item['Reason']=str(exc)
+                rows.append(item)
+        except (ValueError,KeyError) as exc:entry['Reason']=str(exc);rows.append(entry)
+    return {'rows':rows,'changes':changes}
+
+
+def _annual_audit_plan(raw,name,rules,tracked_year=2027):
+    wb=_annual_rob_bytes(raw,name);weeks=_annual_audit_weeks(wb);blocks={};storage=_annual_audit_formula_storage(raw,wb)
+    rows=[];changes={};expectations={};conflicts=set()
+    for rule_index,raw_rule in enumerate(rules):
+        rule=_annual_audit_rule(raw_rule)
+        if rule['section']!='monthly':
+            sub=_annual_audit_footer_rule_plan(wb,raw,name,rule,tracked_year,storage)
+            rows+=sub['rows']
+            for entry in sub['rows']:
+                if not entry['Cell'] or not entry['Proposed'] or entry['Status']=='Needs review':continue
+                key=(entry['Sheet'],entry['Cell']);proposed=entry['Proposed']
+                if key in expectations and _annual_audit_formula_key(expectations[key],key[0])!=_annual_audit_formula_key(proposed,key[0]):conflicts.add(key)
+                expectations[key]=proposed
+            for change in sub['changes']:changes[(change['sheet'],change['cell'])]=change
+            continue
+        for week,sheet in weeks.items():
+            if week not in rule['weeks']:continue
+            ws=wb[sheet]
+            try:
+                table=blocks.setdefault(sheet,_annual_audit_blocks(ws));years=_annual_audit_columns(wb,ws)
+                mode=rule.get('column_mode','tracked')
+                if mode=='all_years':columns=list(years)
+                elif mode=='header':columns=[_annual_audit_header_column(wb,ws,rule.get('heading',''))]
+                else:columns=[c for c,y in years.items() if y==int(rule.get('year',tracked_year) if mode=='year' else tracked_year)]
+                if not columns:raise ValueError('The requested year column is missing.')
+                if mode!='all_years' and len(columns)!=1:raise ValueError('The requested year column is ambiguous.')
+            except ValueError as exc:
+                rows.append({'Rule':rule.get('name',rule['target']),'Sheet':sheet,'Month':'','Cell':'','Current':'','Proposed':'','Status':'Needs review','Reason':str(exc)});continue
+            for month in rule['months']:
+                for col in columns:
+                    entry={'Rule':rule.get('name',rule['target']),'Sheet':sheet,'Month':calendar.month_abbr[month],'Cell':'','Current':'','Proposed':'','Status':'Needs review','Reason':''}
+                    try:
+                        locations=table.get(month,{}).get('labels',{}).get(rule['target'],[])
+                        if len(locations)!=1:raise ValueError(f'Target row {rule["target"]!r} matched {len(locations)} rows.')
+                        target=ws.cell(locations[0],col);entry['Cell']=target.coordinate;entry['Current']=str(target.value) if target.value is not None else ''
+                        if isinstance(target,openpyxl.cell.cell.MergedCell):raise ValueError('Target lies inside a merged cell.')
+                        store=storage[sheet]
+                        if target.coordinate in store['protected'] or any(c1<=col<=c2 and r1<=target.row<=r2 for c1,r1,c2,r2 in store['ranges']):raise ValueError('Shared, array or table formula requires a full-range review; cell repair was skipped.')
+                        expression=rule['expression']
+                        proposed='='+re.sub(r'\{([^{}]+)\}',lambda m:_annual_audit_resolve(wb,ws,month,col,m.group(1),weeks,blocks),expression)
+                        entry['Proposed']=proposed
+                        key=(sheet,target.coordinate)
+                        if key in expectations and _annual_audit_formula_key(expectations[key],sheet)!=_annual_audit_formula_key(proposed,sheet):
+                            conflicts.add(key);raise ValueError('Conflicting rules propose different formulas for this cell.')
+                        expectations[key]=proposed
+                        # Resolve a direct target reference before writing a circular formula.
+                        from openpyxl.formula import Tokenizer
+                        for item in Tokenizer(proposed).items:
+                            reference=item.value.replace('$','').replace("'",'')
+                            if item.type=='OPERAND' and item.subtype=='RANGE' and reference in (target.coordinate,sheet+'!'+target.coordinate):raise ValueError('The proposed rule references its own target cell.')
+                        if _annual_audit_formula_key(target.value,sheet)==_annual_audit_formula_key(proposed,sheet):entry['Status']='Correct'
+                        elif target.value not in (None,'') and not is_formula(target.value) and not rule.get('replace_values',False):entry['Status']='Manual value — retained';entry['Reason']='Enable replacing manual values only if this cell must contain a formula.'
+                        else:
+                            entry['Status']='Fix proposed';key=(sheet,target.coordinate)
+                            prior=changes.get(key)
+                            if prior and _annual_audit_formula_key(prior['new'],sheet)!=_annual_audit_formula_key(proposed,sheet):
+                                prior['blocked']=True;raise ValueError('Two rules propose different formulas for this cell.')
+                            changes[key]={'sheet':sheet,'cell':target.coordinate,'old':target.value,'new':proposed,'rule':rule.get('name',rule['target']),'blocked':bool(prior and prior.get('blocked'))}
+                    except (ValueError,KeyError) as exc:entry['Reason']=str(exc)
+                    rows.append(entry)
+    for entry in rows:
+        if (entry['Sheet'],entry['Cell']) in conflicts or changes.get((entry['Sheet'],entry['Cell']),{}).get('blocked'):
+            entry['Status']='Needs review';entry['Reason']='Conflicting rules; no automatic change.'
+    candidates=[change for key,change in changes.items() if not change.get('blocked') and key not in conflicts]
+    circular=_annual_audit_cycles(wb,candidates)
+    for entry in rows:
+        key=(entry['Sheet'],entry['Cell'])
+        if key in circular:entry['Status']='Needs review';entry['Reason']=circular[key]
+    changes=[change for change in candidates if (change['sheet'],change['cell']) not in circular]
+    return {'name':name,'sha256':hashlib.sha256(raw).hexdigest(),'raw':raw,'rows':rows,'changes':changes,'storage':storage}
+
+
+def _annual_audit_patch(raw,changes,storage=None):
+    """Patch reviewed cells/tab colors; retain styles, charts, VBA and other ZIP entries. Expand only touched, validated shared-formula groups."""
+    from xml.sax.saxutils import escape as xml_escape
+    if not changes:return raw
+    storage=storage or _annual_audit_formula_storage(raw,None)
+    changes=list(changes);targets={(c['sheet'],c['cell']) for c in changes};expanded=set();book=None
+    for change in list(changes):
+        members=storage[change['sheet']].get('shared',{}).get(change['cell'],[])
+        for coordinate in members:
+            key=(change['sheet'],coordinate)
+            if key in targets or key in expanded:continue
+            if book is None:book=_annual_rob_bytes(raw,'workbook.xlsx')
+            value=book[change['sheet']][coordinate].value
+            if not is_formula(value):raise ValueError('Shared formula group could not be expanded safely.')
+            changes.append({'sheet':change['sheet'],'cell':coordinate,'old':value,'new':value,'kind':'shared_expansion'})
+            expanded.add(key)
+    by_path={}
+    for change in changes:by_path.setdefault(storage[change['sheet']]['path'],[]).append(change)
+    output=io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(raw)) as source,zipfile.ZipFile(output,'w') as dest:
+        for info in source.infolist():
+            data=source.read(info.filename)
+            if info.filename in by_path:
+                text=data.decode('utf-8')
+                for change in by_path[info.filename]:
+                    if change.get('kind')=='tab_color':
+                        text=re.sub(r'<(?:[A-Za-z_][\w.-]*:)?tabColor\b[^>]*(?:/>|>.*?</(?:[A-Za-z_][\w.-]*:)?tabColor\s*>)','',text,flags=re.S)
+                        continue
+                    coordinate=change['cell'];tag=r'(?:[A-Za-z_][\w.-]*:)?'
+                    pattern=re.compile(r'<(?P<p>'+tag+r')c\b(?=[^>]*\br=[\"\']'+re.escape(coordinate)+r'[\"\'])(?P<attrs>[^>]*?)(?:\s*/>|>(?P<body>.*?)</(?P=p)c\s*>)',re.S)
+                    matches=list(pattern.finditer(text))
+                    value=change['new']
+                    if is_formula(value):content=lambda prefix:'<'+prefix+'f>'+xml_escape(value[1:])+'</'+prefix+'f>'
+                    elif value is None:content=lambda prefix:''
+                    elif isinstance(value,(int,float)) and not isinstance(value,bool):content=lambda prefix:'<'+prefix+'v>'+repr(value)+'</'+prefix+'v>'
+                    elif isinstance(value,str):content=lambda prefix:'<'+prefix+'is><'+prefix+'t xml:space="preserve">'+xml_escape(value)+'</'+prefix+'t></'+prefix+'is>'
+                    else:raise ValueError('Unsupported replacement value for '+coordinate)
+                    if len(matches)>1:raise ValueError('Duplicate worksheet cell '+coordinate)
+                    if matches:
+                        match=matches[0];prefix=match.group('p');attrs=re.sub(r'\s+t=[\"\'][^\"\']*[\"\']','',match.group('attrs'))
+                        if isinstance(value,str) and not is_formula(value):attrs+=' t="inlineStr"'
+                        body=match.group('body') or ''
+                        body=re.sub(r'<'+tag+r'(?:f|v|is)\b[^>]*(?:/>|>.*?</'+tag+r'(?:f|v|is)\s*>)','',body,flags=re.S)
+                        replacement='<'+prefix+'c'+attrs+'>'+content(prefix)+body+'</'+prefix+'c>'
+                        text=text[:match.start()]+replacement+text[match.end():]
+                    else:
+                        row_number=openpyxl.utils.cell.coordinate_from_string(coordinate)[1]
+                        row_pattern=re.compile(r'(<(?P<p>'+tag+r')row\b(?=[^>]*\br=[\"\']'+str(row_number)+r'[\"\'])[^>]*>)(?P<body>.*?)</(?P=p)row\s*>',re.S)
+                        match=row_pattern.search(text)
+                        if match is None:raise ValueError('Target worksheet row is absent: '+coordinate)
+                        prefix=match.group('p');body=match.group('body');new_cell='<'+prefix+'c r="'+coordinate+'"'+(' t="inlineStr"' if isinstance(value,str) and not is_formula(value) else '')+'>'+content(prefix)+'</'+prefix+'c>'
+                        target_col=column_index_from_string(openpyxl.utils.cell.coordinate_from_string(coordinate)[0]);position=len(body)
+                        extension=re.search(r'<'+tag+r'extLst\b',body)
+                        if extension:position=extension.start()
+                        for cell in re.finditer(r'<'+tag+r'c\b[^>]*\br=[\"\']([A-Z]+)\d+[\"\']',body):
+                            if column_index_from_string(cell.group(1))>target_col:position=cell.start();break
+                        replacement=match.group(1)+body[:position]+new_cell+body[position:]+'</'+prefix+'row>'
+                        text=text[:match.start()]+replacement+text[match.end():]
+                data=text.encode('utf-8')
+            if info.filename=='xl/workbook.xml':
+                text=data.decode('utf-8')
+                calc=re.search(r'<(?P<p>(?:[A-Za-z_][\w.-]*:)?)calcPr\b[^>]*/>',text)
+                if calc:
+                    attrs=re.sub(r'\s+(?:calcMode|fullCalcOnLoad|forceFullCalc|calcId)=[\"\'][^\"\']*[\"\']','',calc.group(0))
+                    attrs=attrs[:-2]+' calcId="0" calcMode="auto" fullCalcOnLoad="1" forceFullCalc="1"/>'
+                    text=text[:calc.start()]+attrs+text[calc.end():]
+                else:
+                    end=re.search(r'</(?P<p>(?:[A-Za-z_][\w.-]*:)?)workbook\s*>',text)
+                    later=re.search(r'<(?:[A-Za-z_][\w.-]*:)?(?:oleSize|customWorkbookViews|pivotCaches|smartTagPr|smartTagTypes|webPublishing|fileRecoveryPr|webPublishObjects|extLst)\b',text)
+                    if end:
+                        at=later.start() if later else end.start()
+                        text=text[:at]+'<'+end.group('p')+'calcPr calcId="0" calcMode="auto" fullCalcOnLoad="1" forceFullCalc="1"/>'+text[at:]
+                data=text.encode('utf-8')
+            dest.writestr(info,data)
+        dest.comment=source.comment
+    patched=output.getvalue();verify=_annual_rob_bytes(patched,'report.xlsx')
+    for change in changes:
+        if change.get('kind')=='tab_color':
+            if verify[change['sheet']].sheet_properties.tabColor is not None:raise ValueError('Tab color was not cleared.')
+            continue
+        value=verify[change['sheet']][change['cell']].value
+        if isinstance(value,(datetime.date,datetime.datetime)) and isinstance(change['new'],(int,float)):value=openpyxl.utils.datetime.to_excel(value,verify.epoch)
+        if value!=change['new']:raise ValueError('Worksheet patch did not verify: '+change['cell'])
+    return patched
+
+
+def _annual_audit_year_folder(service,hotel_id,year,folder_override=None):
+    infos=_annual_folder_choices(service,hotel_id)
+    if folder_override:
+        if folder_override not in infos:raise ValueError('Folder override is outside this hotel discovery group.')
+        infos={folder_override:infos[folder_override]}
+    years={f['id']:f for f in infos.values() if _annual_is_year_folder(f,year)}
+    if len(years)==1:return next(iter(years.values()))
+    if len(years)>1:raise ValueError('Multiple reporting-year folders match; choose the correct folder on Folders & masters.')
+    roots={f['id']:f for f in infos.values() if not re.search(r'20\d{2}',f['name']) and not _annual_is_month_folder(f)}
+    if not roots:
+        for info in infos.values():
+            for parent in info.get('parents',[]):
+                meta=service.files().get(fileId=parent,fields='id,name,mimeType,parents',supportsAllDrives=True).execute()
+                if _annual_is_year_folder(meta,year):years[parent]=meta
+                elif not re.search(r'20\d{2}',meta['name']):roots[parent]=meta
+    for root in roots.values():
+        for item in _annual_children(service,root['id']):
+            if item.get('mimeType')==_ANNUAL_FOLDER_MIME and _annual_is_year_folder(item,year):years[item['id']]=item
+    if len(years)!=1:raise ValueError(f'Expected one {year} Revenue Reports folder; found {len(years)}. Use Folder selection to resolve it.')
+    return next(iter(years.values()))
+
+
+def _annual_approved_setup_plan(raw,name,year,checks):
+    """Approved label-driven setup corrections; unapproved comparison flags stay report-only."""
+    checks=set(checks);wb=_annual_rob_bytes(raw,name);weeks=_annual_audit_weeks(wb)
+    storage=_annual_audit_formula_storage(raw,wb);rows=[];changes={}
+    if 1 not in weeks:raise ValueError('Week 1 is required for setup year/header links.')
+    first=wb[weeks[1]];quote=lambda s:"'"+s.replace("'","''")+"'!"
+    def propose(ws,row,col,new,title,month=''):
+        cell=ws.cell(row,col);old=cell.value
+        if old==new:return
+        # Treat existing local-equivalent formulas as correct, but keep cross-week year links explicit.
+        if title!='Reporting-year headings' and is_formula(old) and is_formula(new) and _annual_audit_formula_key(old,ws.title)==_annual_audit_formula_key(new,ws.title):return
+        store=storage[ws.title]
+        blocked=isinstance(cell,openpyxl.cell.cell.MergedCell) or (cell.coordinate not in store.get('shared',{}) and (cell.coordinate in store['protected'] or any(c1<=col<=c2 and r1<=row<=r2 for c1,r1,c2,r2 in store['ranges'])))
+        rows.append({'Rule':title,'Sheet':ws.title,'Month':month,'Cell':cell.coordinate,'Current':str(old) if old is not None else '',
+            'Proposed':str(new) if new is not None else '', 'Status':'Needs review' if blocked else 'Fix proposed',
+            'Reason':'Merged/shared/array/table cell needs full-range review.' if blocked else 'Approved setup correction located by table labels and headings.'})
+        if not blocked:changes[(ws.title,cell.coordinate)]={'sheet':ws.title,'cell':cell.coordinate,'old':old,'new':new,'kind':'approved_setup'}
+    def anchors(ws,label):
+        wanted=_annual_audit_label(label)
+        return [(cell.row,cell.column) for row in ws.iter_rows(max_row=min(ws.max_row,350),max_col=min(ws.max_column,30)) for cell in row if _annual_audit_label(cell.value)==wanted]
+    def unique(ws,label):
+        found=anchors(ws,label)
+        if len(found)!=1:
+            rows.append({'Rule':'Approved setup','Sheet':ws.title,'Month':'','Cell':'','Current':'','Proposed':'','Status':'Needs review','Reason':f'{label!r} matched {len(found)} headings; this section was skipped.'})
+            return None
+        return found[0]
+    first_blocks=_annual_audit_blocks(first);first_cols=sorted(_annual_audit_columns(wb,first))
+    first_month=min(b['header'] for b in first_blocks.values())
+    def year_row(ws,col,month_row):
+        # Header values may be stale; locate the numeric year run above the monthly table.
+        found=[r for r in range(1,month_row) if isinstance(_annual_audit_header_value(wb,ws,r,col),(int,float)) and 2000<=_annual_audit_header_value(wb,ws,r,col)<=2100]
+        if len(found)!=1:raise ValueError('The main year-header row is ambiguous.')
+        return found[0]
+    fy=year_row(first,first_cols[-1],first_month)
+    first_npu=unique(first,'Groups NPU') if checks & {'years','npu_current','npu_table'} else None
+    first_adjusted=unique(first,'Total YTD Minus Groups NPU') if checks & {'years','npu_current','npu_table'} else None
+    first_groups=anchors(first,'Groups')
+    for week,sheet in weeks.items():
+        ws=wb[sheet];blocks=_annual_audit_blocks(ws);cols=sorted(_annual_audit_columns(wb,ws));month_row=min(b['header'] for b in blocks.values())
+        yr=year_row(ws,cols[-1],month_row)
+        npu=unique(ws,'Groups NPU') if checks & {'years','npu_current','npu_table'} else None
+        adjusted=unique(ws,'Total YTD Minus Groups NPU') if checks & {'years','npu_current','npu_table'} else None
+        if 'group_heading' in checks and week!=1:
+            source=first.cell(fy,first_cols[-1]+2)
+            if source.value and not is_formula(source.value) and 'group' in _annual_audit_label(source.value):
+                propose(ws,yr,cols[-1]+2,'='+quote(first.title)+source.coordinate,'Group NPU main heading')
+        if 'years' in checks:
+            for index,col in enumerate(cols):
+                source_col=first_cols[index] if index<len(first_cols) else None
+                if source_col is None:continue
+                new=year-len(cols)+1+index if week==1 else '='+quote(first.title)+first.cell(fy,source_col).coordinate
+                propose(ws,yr,col,new,'Reporting-year headings')
+            for r,c in [p for p in anchors(ws,'Groups') if p[1]>cols[-1]]:
+                # Only the I/J-style Groups budget table, identified by its adjacent headings.
+                left=_annual_audit_header_value(wb,ws,r+1,c);right=_annual_audit_header_value(wb,ws,r+1,c+1)
+                if not ('budget' in str(left).lower() and 'month' in str(right).lower()):continue
+                matching=[p for p in first_groups if p[1]>first_cols[-1] and re.match(r'^20\d{2}\s+budget$',str(_annual_audit_header_value(wb,first,p[0]+1,p[1])),re.I)]
+                if len(matching)!=1:continue
+                for offset in (0,1):
+                    source=first.cell(matching[0][0]+1,matching[0][1]+offset)
+                    top_col=c+offset
+                    formula='='+ws.cell(month_row,top_col).coordinate if week==1 else '='+quote(first.title)+source.coordinate
+                    propose(ws,r+1,c+offset,formula,'Reporting-year headings')
+            # Main budget headings use current/last year; only header cells change, never budget figures.
+            for c in range(cols[-1]+1,min(ws.max_column,30)+1):
+                label=str(_annual_audit_header_value(wb,ws,month_row,c) or '')
+                match=re.fullmatch(r'\s*20\d{2}\s+(.+?)\s*',label)
+                if not match or not re.search(r'budget|month[ -]?end',match.group(1),re.I):continue
+                current='budget' in match.group(1).lower();source_col=cols[-1] if current else cols[-2]
+                suffix=match.group(1).replace('"','""')
+                formula='='+ws.cell(yr,source_col).coordinate+'&" '+suffix+'"' if week==1 else '='+quote(first.title)+first.cell(first_month,c).coordinate
+                propose(ws,month_row,c,formula,'Reporting-year headings')
+            if npu and first_npu:
+                for offset in (0,1):
+                    new='='+ws.cell(yr,cols[-1-offset]).coordinate if week==1 else '='+quote(first.title)+first.cell(first_npu[0]+1,first_npu[1]+offset).coordinate
+                    propose(ws,npu[0]+1,npu[1]+offset,new,'Reporting-year headings')
+            if adjusted and first_adjusted:
+                for offset in (0,1):
+                    new='='+ws.cell(yr,cols[-1-offset]).coordinate if week==1 else '='+quote(first.title)+first.cell(first_adjusted[0]+1,first_adjusted[1]+offset).coordinate
+                    propose(ws,adjusted[0]+1,adjusted[1]+offset,new,'Reporting-year headings')
+        if checks & {'monthly_percent','npu_current','npu_table'}:
+            _,concepts=_annual_reference_keys(ws)
+            compare_headers=[cell.column for row in ws.iter_rows(min_row=month_row,max_row=month_row,max_col=min(ws.max_column,30)) for cell in row if _annual_audit_label(cell.value)=='current vs last year']
+            budget_cols=[c for c in range(cols[-1]+1,min(ws.max_column,30)+1) if 'budget' in str(_annual_audit_header_value(wb,ws,month_row,c) or '').lower()]
+            end_cols=[c for c in range(cols[-1]+1,min(ws.max_column,30)+1) if re.search(r'month[ -]?end',str(_annual_audit_header_value(wb,ws,month_row,c) or ''),re.I)]
+            if 'monthly_percent' in checks and len(compare_headers)==len(end_cols)==1:
+                for month,block in blocks.items():
+                    for target,metric in (('group rms sold','revenue'),('group rm rev','room nights')):
+                        dest=block['labels'].get(target,[]);source=block['labels'].get(metric,[])
+                        if len(dest)!=1 or len(source)!=1:continue
+                        r=source[0];new='=IFERROR('+ws.cell(r,cols[-1]).coordinate+'/'+ws.cell(r,end_cols[0]).coordinate+',0)'
+                        propose(ws,dest[0],compare_headers[0],new,'Monthly current-year / last-year percentages',calendar.month_abbr[month])
+            if checks & {'npu_current','npu_table'} and adjusted and npu and len(compare_headers)==len(end_cols)==1:
+                titles=[(cell.row,cell.column) for row in ws.iter_rows(max_row=min(ws.max_row,350),max_col=min(ws.max_column,30)) for cell in row
+                        if _annual_audit_label(cell.value) in ('current vs budget w npu groups','current vs budget w o npu groups','current vs budget without npu groups')]
+                table=titles[0] if len(titles)==1 else None
+                if 'npu_table' in checks and table:
+                    tr,tc=table
+                    propose(ws,tr,tc,'Current Vs Budget w/o NPU Groups','NPU comparison table headings')
+                    propose(ws,tr+1,tc,'Current vs Budget','NPU comparison table headings')
+                    propose(ws,tr+1,tc+1,'Current vs. Last Year','NPU comparison table headings')
+                for offset,metric in enumerate(('revenue','room nights','adr'),2):
+                    total_row=concepts.get(('summary','total',metric))
+                    if total_row is None:continue
+                    r=adjusted[0]+offset
+                    left=ws.cell(r,adjusted[1]).coordinate
+                    dest_col=table[1]+1 if table else compare_headers[0]
+                    dest_row=table[0]+offset if table else r
+                    propose(ws,dest_row,dest_col,'='+left+'-'+ws.cell(total_row,end_cols[0]).coordinate,'NPU comparisons use current-year adjusted totals')
+                    if 'npu_table' in checks and table and len(budget_cols)==1:
+                        propose(ws,dest_row,table[1],'='+left+'-'+ws.cell(total_row,budget_cols[0]).coordinate,'NPU current versus budget comparisons')
+                # Percentage row stays a revenue ratio, with its existing percentage format.
+                if 'npu_table' in checks and table and len(budget_cols)==1:
+                    total_row=concepts.get(('summary','total','revenue'))
+                    if total_row:
+                        left=ws.cell(adjusted[0]+2,adjusted[1]).coordinate
+                        for offset,denom in ((0,budget_cols[0]),(1,end_cols[0])):
+                            propose(ws,table[0]+5,table[1]+offset,'=IFERROR('+left+'/'+ws.cell(total_row,denom).coordinate+',0)','NPU revenue percentages')
+                if 'npu_table' in checks and not table:
+                    rows.append({'Rule':'NPU comparison table','Sheet':sheet,'Month':'','Cell':'','Current':'','Proposed':'','Status':'Needs review','Reason':'Comparison table title was missing or ambiguous; table heading/budget fixes were skipped.'})
+    candidates=list(changes.values());circular=_annual_audit_cycles(wb,candidates)
+    for entry in rows:
+        key=(entry['Sheet'],entry['Cell'])
+        if key in circular:entry['Status']='Needs review';entry['Reason']=circular[key]
+    return {'raw':raw,'name':name,'sha256':hashlib.sha256(raw).hexdigest(),'storage':storage,'rows':rows,
+            'changes':[c for c in candidates if (c['sheet'],c['cell']) not in circular]}
+
+
+def _annual_master_cleanup_plan(raw,name,checks=None,require_master=True):
+    checks=set(checks or ('rooms','gnpu','colors'))
+    wb=_annual_rob_bytes(raw,name);rows=[];changes=[];storage=_annual_audit_formula_storage(raw,wb)
+    if require_master and 'MASTER' not in name.upper():
+        return {'raw':raw,'name':name,'sha256':hashlib.sha256(raw).hexdigest(),'storage':storage,'changes':[],
+                'rows':[{'Rule':'Master cleanup','Sheet':'','Month':'','Cell':'','Current':'','Proposed':'','Status':'Not applicable','Reason':'Input and tab-color cleanup is restricted to master templates; monthly actuals were not targeted.'}]}
+    week_names=set(_annual_audit_weeks(wb).values())
+    for ws in wb.worksheets:
+        if ws.title not in week_names:continue
+        table=_annual_audit_blocks(ws)
+        year_columns=sorted(_annual_audit_columns(wb,ws))
+        gnpu_column=max(year_columns)+2
+        if gnpu_column in (9,10):gnpu_column=None
+        for month,block in table.items():
+            requested=[]
+            if 'rooms' in checks:
+                for label in ('revenue','room nights'):
+                    for row in block['labels'].get(label,[]):requested.extend((row,col,'Revenue / Room Nights inputs') for col in year_columns if col not in (9,10))
+            if 'gnpu' in checks:
+                for label in ('group rms sold','group rm rev'):
+                    for row in block['labels'].get(label,[]):
+                        if gnpu_column:requested.append((row,gnpu_column,'Group Not Picked Up inputs'))
+            if 'gnpu' in checks and gnpu_column:
+                rms=block['labels'].get('group rms sold',[]);rev=block['labels'].get('group rm rev',[]);adr=block['labels'].get('group rm adr',[])
+                if len(rms)==len(rev)==len(adr)==1:
+                    row=adr[0];column=get_column_letter(gnpu_column)
+                    requested.append((row,gnpu_column,'GNPU ADR = revenue / room nights'))
+                else:
+                    rows.append({'Rule':'GNPU layout','Sheet':ws.title,'Month':calendar.month_abbr[month],'Cell':'','Current':'','Proposed':'','Status':'Needs review','Reason':'GNPU row labels are missing or ambiguous.'})
+            for row,col,title in requested:
+                cell=ws.cell(row,col);value=cell.value
+                new=('=IFERROR('+get_column_letter(col)+str(rev[0])+'/'+get_column_letter(col)+str(rms[0])+',0)') if title.startswith('GNPU ADR') else None
+                if value==new or (value in (None,'') and new is None) or (is_formula(value) and is_formula(new) and _annual_audit_formula_key(value,ws.title)==_annual_audit_formula_key(new,ws.title)):continue
+                formula=is_formula(value) or cell.data_type=='f'
+                keep=formula and title=='Revenue / Room Nights inputs'
+                store=storage[ws.title]
+                blocked=isinstance(cell,openpyxl.cell.cell.MergedCell) or (cell.coordinate not in store.get('shared',{}) and (cell.coordinate in store['protected'] or any(c1<=col<=c2 and r1<=row<=r2 for c1,r1,c2,r2 in store['ranges'])))
+                rows.append({'Rule':title,'Sheet':ws.title,'Month':calendar.month_abbr[month],'Cell':cell.coordinate,'Current':str(value) if value is not None else '', 'Proposed':new or '',
+                             'Status':'Needs review' if blocked else 'Formula retained' if keep else 'Fix proposed',
+                             'Reason':'Shared/array/merged cell needs review.' if blocked else 'Revenue / Room Nights calculations are retained.' if keep else 'Approved GNPU layout: two blank inputs followed by revenue divided by room nights.' if 'GNPU' in title or 'Picked Up' in title else 'Clear carried-over input; budgets and other cells are unchanged.'})
+                if not keep and not blocked:changes.append({'sheet':ws.title,'cell':cell.coordinate,'old':value,'new':new,'kind':'input'})
+        if 'colors' in checks and ws.sheet_properties.tabColor is not None:
+            color=ws.sheet_properties.tabColor
+            rows.append({'Rule':'Blank tab colors','Sheet':ws.title,'Month':'','Cell':'(tab color)','Current':str(color),'Proposed':'No color','Status':'Fix proposed','Reason':'Master week tabs start unreported.'})
+            changes.append({'sheet':ws.title,'cell':None,'old':str(color),'new':None,'kind':'tab_color'})
+    return {'raw':raw,'name':name,'sha256':hashlib.sha256(raw).hexdigest(),'storage':storage,'rows':rows,'changes':changes}
+
+
+def _annual_prepare_rob_master_copy(raw,name,target_year=2027,clear_inputs=True):
+    checks=['npu_current','npu_table','monthly_percent','group_heading','years']+(['rooms','gnpu','colors'] if clear_inputs else [])
+    plan=_annual_audit_combined_plan(raw,name,[],target_year,checks,require_master=False)
+    return _annual_audit_patch(raw,plan['changes'],plan['storage'])
+
+
+def _annual_audit_combined_plan(raw,name,rules,year,cleanup_checks=None,reference=None,require_master=True):
+    if rules:plan=_annual_audit_plan(raw,name,rules,year)
+    else:plan={'raw':raw,'name':name,'sha256':hashlib.sha256(raw).hexdigest(),'storage':_annual_audit_formula_storage(raw,None),'rows':[],'changes':[]}
+    if cleanup_checks:
+        clean=_annual_master_cleanup_plan(raw,name,cleanup_checks,require_master=require_master)
+        approved=_annual_approved_setup_plan(raw,name,year,cleanup_checks) if set(cleanup_checks)&{'years','npu_current','npu_table','monthly_percent','group_heading'} else {'rows':[],'changes':[]}
+        clean['rows']+=approved['rows'];clean['changes']+=approved['changes']
+        existing={(c['sheet'],c['cell']):c for c in plan['changes']};conflicts=set()
+        for change in clean['changes']:
+            key=(change['sheet'],change['cell'])
+            if key in existing and existing[key]['new']!=change['new']:conflicts.add(key)
+            else:existing[key]=change
+        plan['rows']+=clean['rows']
+        for row in plan['rows']:
+            if (row['Sheet'],row['Cell']) in conflicts:row['Status']='Needs review';row['Reason']='Cleanup and formula rules conflict; no automatic change.'
+        plan['changes']=[c for key,c in existing.items() if key not in conflicts]
+    if reference:
+        plan['rows']+=_annual_compare_reference(raw,name,reference['raw'],reference['sheet'],reference['columns'])
+        plan['rows']+=_annual_audit_footer_headings(raw,name)
+    return plan
+
+
+def _annual_reference_keys(ws):
+    tables=_annual_audit_blocks(ws);rows={};inverse={}
+    for month,table in tables.items():
+        rows[table['header']]=('header',month);inverse[('header',month)]=table['header']
+        for label,positions in table['labels'].items():
+            if len(positions)==1:rows[positions[0]]=('metric',month,label);inverse[('metric',month,label)]=positions[0]
+    footer=max(t['header'] for t in tables.values());label_col=next(iter(tables.values()))['label_col']
+    for row in range(footer+1,min(ws.max_row,250)+1):
+        section=_annual_audit_label(ws.cell(row,label_col).value)
+        if section not in ('total','total group'):continue
+        rows[row]=('summary_header',section);inverse[('summary_header',section)]=row
+        for r in range(row+1,min(ws.max_row,row+15)+1):
+            label=_annual_audit_label(ws.cell(r,label_col).value)
+            if label in ('total','total group'):break
+            key=('summary',section,label)
+            if label in ('revenue','room nights','adr') and key not in inverse:rows[r]=key;inverse[key]=r
+    return rows,inverse
+
+
+def _annual_compare_reference(raw,name,reference_bytes,reference_sheet='wk one',columns=None):
+    """Report-only reference comparison. Never turns differences into repair instructions."""
+    from openpyxl.formula import Tokenizer
+    source_book=_annual_rob_bytes(reference_bytes,'reference.xlsx');dest_book=_annual_rob_bytes(raw,name)
+    if reference_sheet not in source_book.sheetnames:raise ValueError('Reference tab is not present.')
+    source=source_book[reference_sheet];source_keys,_=_annual_reference_keys(source);columns=columns or list(range(7,14));report=[]
+    for _,sheet in _annual_audit_weeks(dest_book).items():
+        dest=dest_book[sheet];_,dest_keys=_annual_reference_keys(dest)
+        for sr in range(1,min(source.max_row,350)+1):
+            key=source_keys.get(sr);dr=dest_keys.get(key) if key and key[0] in ('header','metric') else sr
+            if dr is None:continue
+            for col in columns:
+                ref=source.cell(sr,col);cell=dest.cell(dr,col);a=ref.value;b=cell.value
+                if not is_formula(a) and not is_formula(b):continue
+                expected=a
+                if is_formula(a):
+                    parts=[]
+                    for token in Tokenizer(a).items:
+                        value=token.value
+                        if token.type=='OPERAND' and token.subtype=='RANGE' and '!' not in value:
+                            def remap(match):
+                                c=column_index_from_string(match.group(1).replace('$',''));r=int(match.group(2).replace('$',''))
+                                if c>13:return match.group(0)
+                                concept=source_keys.get(r)
+                                target=dest_keys.get(concept,r) if concept and not (concept[0] in ('summary','summary_header') and c>5) else r
+                                return match.group(1)+('$' if match.group(2).startswith('$') else '')+str(target)
+                            value=re.sub(r'(\$?[A-Z]+)(\$?\d+)',remap,value)
+                        parts.append(value)
+                    expected='='+''.join(parts)
+                same=is_formula(a) and is_formula(b) and _annual_audit_formula_key(expected,sheet)==_annual_audit_formula_key(b,sheet)
+                month=calendar.month_abbr[key[1]] if key and key[0] in ('header','metric') else ''
+                metric=key[2] if key and key[0] in ('metric','summary') else str(source.cell(sr,1).value or 'Footer / heading')
+                row={'Rule':'Reference comparison — report only','Sheet':sheet,'Month':month,'Cell':cell.coordinate,'Current':str(b) if b is not None else '',
+                     'Proposed':'','Status':'Reference difference','Reason':'','Reference cell':reference_sheet+'!'+ref.coordinate,'Reference formula/value':str(a) if a is not None else '',
+                     'Reference pattern at target':str(expected) if expected is not None else '','Row label':metric}
+                if not same:
+                    reason='Formula pattern differs from the reference.' if is_formula(a) and is_formula(b) else 'Formula versus value/blank difference; not automatically an error.'
+                    if col in (9,10) and is_formula(b) and re.match(r"^='?wk one'?![IJ]\d+$",b,re.I):reason='Later-week budget/month-end link to Week 1; structural difference, not an automatic error.'
+                    if not key or key[0] not in ('header','metric'):reason+=' Footer/right-side target position requires review; left-side total references are aligned by label.'
+                    row['Reason']=reason;report.append(dict(row))
+                if is_formula(b):
+                    for token in Tokenizer(b).items:
+                        if token.type=='OPERAND' and token.subtype=='RANGE' and re.fullmatch(r'\$?F\$?\d+',token.value) and dest[token.value.replace('$','')].value is None:
+                            extra=dict(row);extra.update(Status='Suspected blank-column reference',Reason='Formula uses blank '+token.value+'. '+('The same F-column reference is also present in the uploaded reference.' if is_formula(a) and re.search(r'\bF\d+',a) else 'Review against the intended tracked-year column.'))
+                            report.append(extra);break
+    return report
+
+
+def _annual_audit_footer_headings(raw,name):
+    wb=_annual_rob_bytes(raw,name);report=[]
+    for _,sheet in _annual_audit_weeks(wb).items():
+        ws=wb[sheet];year=max(_annual_audit_columns(wb,ws).values())
+        first=min(block['header'] for block in _annual_audit_blocks(ws).values())
+        for row in range(first+1,min(ws.max_row,250)+1):
+            for col in range(7,min(ws.max_column,13)+1):
+                label=_annual_audit_label(ws.cell(row,col).value)
+                if label in ('groups npu','group npu'):
+                    for yc,wanted in ((col,year),(col+1,year-1)):
+                        value=_annual_audit_header_value(wb,ws,row+1,yc)
+                        if isinstance(value,(int,float)) and 2000<=value<=2100 and value!=wanted:
+                            report.append({'Rule':'Footer headings — report only','Sheet':sheet,'Month':'','Cell':ws.cell(row+1,yc).coordinate,
+                                'Current':str(ws.cell(row+1,yc).value),'Proposed':'','Status':'Year heading mismatch',
+                                'Reason':f'Groups NPU heading is {value}; this ROB tracks {year}, so the current/STLY heading should be {wanted}. No automatic change.',
+                                'Reference cell':'','Reference formula/value':'','Reference pattern at target':'','Row label':'Groups NPU year heading'})
+                if label=='groups' and col==9:
+                    for yc in (9,10):
+                        current=_annual_audit_header_value(wb,ws,row+1,yc);main=_annual_audit_header_value(wb,ws,first,yc)
+                        if isinstance(current,str) and isinstance(main,str) and _annual_audit_label(current)!=_annual_audit_label(main):
+                            report.append({'Rule':'Footer headings — report only','Sheet':sheet,'Month':'','Cell':ws.cell(row+1,yc).coordinate,
+                                'Current':str(ws.cell(row+1,yc).value),'Proposed':'','Status':'Header consistency review',
+                                'Reason':f'Group-summary heading resolves to {current!r}; the main heading is {main!r}. Confirm the intended year; budget contents were not changed.',
+                                'Reference cell':'','Reference formula/value':'','Reference pattern at target':'','Row label':'Group-summary budget / month-end heading'})
+    return report
+
+
+def _annual_audit_files(service,hotel_id,hotel_name,year,scope,months,folder_override=None):
+    folder=_annual_audit_year_folder(service,hotel_id,year,folder_override)
+    files={};queue=[folder['id']];seen=set()
+    while queue:
+        parent=queue.pop(0)
+        if parent in seen:continue
+        seen.add(parent)
+        for item in _annual_children(service,parent):
+            name=item.get('name','');upper=name.upper()
+            if item.get('mimeType')==_ANNUAL_FOLDER_MIME:
+                if 'ANCILLARY' not in upper and not re.search(r'\b(ARCHIVE|BACKUP|OLD)\b',upper):queue.append(item['id'])
+                continue
+            if item.get('mimeType') not in _ANNUAL_EXCEL_MIMES or not re.search(r'\bROB\b',upper):continue
+            if re.match(r'^\s*(BACKUP|BAK|OLD|ARCHIVE|COPY)\b',upper):continue
+            years=set(re.findall(r'(?<!\d)(20\d{2})(?!\d)',name))
+            if years and str(year) not in years:continue
+            master='MASTER' in upper
+            tracking=_rob_explicit_tracking_year(name)
+            if tracking is not None and tracking!=year:continue
+            if scope=='Masters only' and not master:continue
+            if scope=='Monthly ROBs only' and master:continue
+            if not master and not any(_monthly_destination_matches_target(name,'',datetime.date(year,m,1)) for m in months):continue
+            files[item['id']]=item
+    if not files:raise ValueError('No matching ROB workbooks were found in the selected year and scope.')
+    return sorted(files.values(),key=lambda f:f['name'].casefold())
+
+
+def _annual_audit_csv(rows):
+    out=io.StringIO(newline='')
+    if not rows:return ''
+    fields=list(dict.fromkeys(key for row in rows for key in row))
+    writer=csv.DictWriter(out,fieldnames=fields,extrasaction='ignore');writer.writeheader()
+    for row in rows:
+        writer.writerow({key:("'"+value if isinstance(value,str) and value.startswith(('=','+','-','@')) else value) for key,value in row.items()})
+    return out.getvalue()
+
+
+def _annual_audit_apply_files(service,plans,selected_ids):
+    results=[];undo={}
+    for file_id in selected_ids:
+        plan=plans[file_id]
+        try:
+            live=drive_download(service,file_id)
+            if hashlib.sha256(live).hexdigest()!=plan['sha256']:raise ValueError('Workbook changed since the audit. Scan again before applying fixes.')
+            output=_annual_audit_patch(live,plan['changes'],plan['storage'])
+            # Recheck after generating the patch, immediately before upload.
+            if hashlib.sha256(drive_download(service,file_id)).hexdigest()!=plan['sha256']:raise ValueError('Workbook changed during preparation. Scan again.')
+            if not plan['changes']:status='No changes needed'
+            else:
+                drive_upload(service,file_id,output,plan['name']);status=f'Applied {len(plan["changes"])} reviewed changes'
+                undo[file_id]={'name':plan['name'],'raw':live,'after_sha256':hashlib.sha256(output).hexdigest()}
+            results.append({'Hotel':plan.get('hotel',''),'Workbook':plan['name'],'Status':status})
+        except Exception as exc:results.append({'Hotel':plan.get('hotel',''),'Workbook':plan['name'],'Status':'Not changed: '+str(exc)})
+    return results,undo
+
+
+def _render_annual_rob_audit():
+    st.subheader('ROB setup audit')
+    st.caption('Create rules using month, row labels and year/table headings. Scan first to see each proposed formula. '
+               'Missing or ambiguous labels and shared/array formulas are reported for review. Budgets are only targeted when you explicitly select their heading.')
+    if st.button('Load hotels for audit',key='annual_audit_load'):
+        hotels=get_hotels_from_drive()
+        st.session_state['annual_2027_hotels_v2']={folder_id:name for name,folder_id in hotels if folder_id and _annual_active_hotel(name)}
+    hotels=st.session_state.get('annual_2027_hotels_v2',{})
+    if not hotels:
+        st.info('Load hotels here or on Folders & masters to start an audit.');return
+    selected=st.multiselect('Hotels to audit',list(hotels),default=list(hotels),format_func=lambda k:hotels[k],key='annual_audit_hotels')
+    left,right=st.columns(2)
+    with left:year=st.selectbox('Reporting year',[2027,2026],key='annual_audit_year')
+    with right:scope=st.selectbox('Workbooks to audit',['Masters only','Monthly ROBs only','Masters and monthly ROBs'],key='annual_audit_scope')
+    file_months=st.multiselect('Monthly report files to include',list(range(1,13)),default=list(range(1,13)),format_func=lambda m:calendar.month_name[m],key='annual_audit_file_months') if scope!='Masters only' else list(range(1,13))
+    checks=st.multiselect('Setup checks',['rooms','gnpu','colors','npu_current','npu_table','monthly_percent','group_heading','years'],default=['rooms','gnpu','colors','npu_current','npu_table','monthly_percent','group_heading','years'],
+        format_func=lambda x:{'rooms':'Blank Revenue / Room Nights inputs (B–E in the standard layout)','gnpu':'GNPU: blank rooms and revenue inputs; ADR = revenue / room nights','colors':'Remove week-tab colors','monthly_percent':'Monthly percentage formulas use current-year / last-year values (E/J)','npu_table':'NPU comparison table: headings, budget differences and revenue percentages','npu_current':'NPU footer comparisons use current-year adjusted totals','group_heading':'Link later-week Group NPU main headings to Week 1','years':'Correct Week 1 reporting years and link footer/later-week year headings'}[x],key='annual_audit_cleanup_checks')
+    st.caption('Input clearing, GNPU layout and tab colors apply only to masters. Approved formula/year-heading checks also work on monthly ROBs. I/J budget figures and formatting are retained. Item 2 annual group comparisons remain on hold. Monthly percentages and the separate NPU comparison table use the approved rules.')
+    reference=None
+    compare=st.checkbox('Compare formulas with a reference workbook — report only',value=False,key='annual_audit_compare_enabled')
+    if compare:
+        reference_upload=st.file_uploader('Reference ROB workbook',type=['xlsx','xlsm'],key='annual_audit_reference_upload')
+        if reference_upload is not None:
+            reference_raw=reference_upload.getvalue()
+            try:
+                reference_book=_annual_rob_bytes(reference_raw,reference_upload.name)
+                reference_sheet=st.selectbox('Reference tab',reference_book.sheetnames,key='annual_audit_reference_sheet')
+                reference_cols=st.multiselect('Reference columns to compare',list(range(1,14)),default=list(range(7,14)),format_func=get_column_letter,key='annual_audit_reference_cols')
+                reference={'raw':reference_raw,'sheet':reference_sheet,'columns':reference_cols}
+                st.caption('Reference differences are flags only. They never create automatic fixes. Footer/right-side table differences require review; later-week budget links can be intentional.')
+            except Exception as exc:st.error('Could not open reference: '+str(exc))
+    st.markdown('**Optional formula rules**')
+    instruction=st.text_area('Describe the formula issue',placeholder='Example: ADR in the 2027 column should be Revenue divided by Room Nights.',key='annual_audit_instruction')
+    if st.button('Use instruction as rule',key='annual_audit_interpret'):
+        try:
+            target,expression=_annual_audit_preset(instruction)
+            st.session_state['annual_audit_target']=target;st.session_state['annual_audit_expression']=expression
+        except ValueError as exc:st.info(str(exc))
+    presets={'ADR':('ADR','IFERROR({Revenue} / {Room Nights},0)'),
+             'Group ADR':('Group Rm ADR','IFERROR({Group Rm Rev} / {Group Rms Sold},0)'),
+             'Permanent ADR':('Perm ADR','IFERROR({Perm Rm Rev} / {Perm Rms Sold},0)'),
+             'Pickup week over week':('Pickup WoW','{Revenue} - {Revenue|previous week}')}
+    preset=st.selectbox('Rule template',list(presets),key='annual_audit_preset')
+    if st.button('Load selected rule template',key='annual_audit_preset_load'):
+        st.session_state['annual_audit_target'],st.session_state['annual_audit_expression']=presets[preset]
+    section_options={'Monthly tables':'monthly','Annual totals':'total','Annual group totals':'group_total','Groups NPU totals':'npu','Adjusted totals without NPU':'adjusted','NPU comparisons':'comparison'}
+    section=section_options[st.selectbox('Table to audit',list(section_options),key='annual_audit_section')]
+    target=st.text_input('Target row label',value='ADR',key='annual_audit_target')
+    expression=st.text_input('Expected calculation using labels',value='IFERROR({Revenue} / {Room Nights},0)',key='annual_audit_expression')
+    st.caption('Examples: {Revenue} / {Room Nights}; {Revenue} - {Revenue|previous week}; '
+               '{Revenue|previous year}; {Revenue|header 2026 Budget}. Optional month: {Revenue|January}. '
+               'For footer rules use Revenue, Room Nights or ADR, and select the footer table. Cross-table example: {Revenue|Adjusted totals|tracked year} - {Revenue|Annual totals|header 2027 Budget}. The instruction helper recognizes ADR and pickup patterns; custom calculations use the labelled expression.')
+    mode_label=st.selectbox('Column to check',['Tracked year','All revenue-year columns','Specific year','Column heading'],key='annual_audit_mode')
+    mode={'Tracked year':'tracked','All revenue-year columns':'all_years','Specific year':'year','Column heading':'header'}[mode_label]
+    specific_year=st.number_input('Column year',min_value=2000,max_value=2100,value=year,key='annual_audit_column_year') if mode=='year' else year
+    heading=st.text_input('Exact column/table heading',placeholder='2026 Budget',key='annual_audit_heading') if mode=='header' else ''
+    st.caption('These month/week choices belong to the new formula rule. Footer rules use all selected week tabs; month choices apply to monthly-table rules. Master cleanup checks cover all month sections and week tabs.')
+    months=st.multiselect('Month sections',list(range(1,13)),default=list(range(1,13)),format_func=lambda m:calendar.month_name[m],key='annual_audit_months')
+    weeks=st.multiselect('Week tabs',list(range(1,7)),default=list(range(1,7)),format_func=lambda w:'Week '+str(w),key='annual_audit_weeks')
+    replace=st.checkbox('Also replace manual values where this rule expects a formula',value=False,key='annual_audit_replace_values')
+    rule_name=st.text_input('Rule name',value='ADR calculation',key='annual_audit_rule_name')
+    if st.button('Add audit rule',key='annual_audit_add'):
+        try:
+            rule=_annual_audit_rule({'name':rule_name,'instruction':instruction,'target':target,'expression':expression,'column_mode':mode,
+                                     'section':section,'year':int(specific_year),'heading':heading,'months':months,'weeks':weeks,'replace_values':replace})
+            st.session_state.setdefault('annual_audit_rules',[]).append(rule)
+            st.session_state.pop('annual_audit_scan',None);st.success('Rule added. Scan the selected workbooks below.')
+        except ValueError as exc:st.error(str(exc))
+    upload=st.file_uploader('Load saved audit rules (JSON)',type=['json'],key='annual_audit_import')
+    if upload is not None and st.button('Import these rules',key='annual_audit_import_go'):
+        try:
+            loaded=json.loads(upload.getvalue().decode('utf-8'))
+            if not isinstance(loaded,list) or len(loaded)>100:raise ValueError('Expected a list of up to 100 rules.')
+            st.session_state['annual_audit_rules']=[_annual_audit_rule(rule) for rule in loaded]
+            st.session_state.pop('annual_audit_scan',None);st.success('Rules imported.')
+        except Exception as exc:st.error(str(exc))
+    rules=st.session_state.get('annual_audit_rules',[])
+    st.caption(f'{len(rules)} reusable formula rule(s) active. Reference comparisons flag differences only.')
+    if not rules and not checks and not reference:return
+    st.dataframe([{'Rule':r.get('name',''),'Target':r['target'],'Table':r.get('section','monthly'),'Calculation':r['expression'],'Column':r.get('heading') or r['column_mode']} for r in rules],hide_index=True,use_container_width=True)
+    remove=st.multiselect('Rules to remove',list(range(len(rules))),format_func=lambda i:f'{i+1}. '+rules[i].get('name',rules[i]['target']),key='annual_audit_remove')
+    if st.button('Remove selected rules',disabled=not remove,key='annual_audit_remove_go'):
+        st.session_state['annual_audit_rules']=[r for i,r in enumerate(rules) if i not in remove];st.session_state.pop('annual_audit_scan',None);st.rerun()
+    st.download_button('Download reusable rules',json.dumps(rules,indent=2),file_name='rob_audit_rules.json',mime='application/json',key='annual_audit_rules_download')
+    fingerprint=hashlib.sha256(json.dumps({'hotels':selected,'year':year,'scope':scope,'rules':rules,'checks':checks,'file_months':file_months,
+        'reference':(hashlib.sha256(reference['raw']).hexdigest(),reference['sheet'],reference['columns']) if reference else None,
+        'overrides':{key:st.session_state.get('annual_2027_override_'+hashlib.sha256(key.encode()).hexdigest()[:16]) for key in selected}},sort_keys=True).encode()).hexdigest()
+    if st.session_state.get('annual_audit_fingerprint')!=fingerprint:st.session_state.pop('annual_audit_scan',None)
+    if st.button('Scan ROBs and preview fixes',disabled=not selected,key='annual_audit_scan_go',type='primary'):
+        service=get_drive_service();plans={};report=[];progress=st.progress(0)
+        for index,hotel_id in enumerate(selected):
+            name=hotels[hotel_id]
+            try:
+                override=st.session_state.get('annual_2027_override_'+hashlib.sha256(hotel_id.encode()).hexdigest()[:16]) or None
+                for file in _annual_audit_files(service,hotel_id,name,year,scope,file_months,override):
+                    try:
+                        plan=_annual_audit_combined_plan(drive_download(service,file['id']),file['name'],rules,year,checks,reference);plan.update(hotel=name,file_id=file['id'])
+                        plans[file['id']]=plan
+                        report.extend(dict(row,Hotel=name,Workbook=file['name']) for row in plan['rows'])
+                    except Exception as exc:report.append({'Hotel':name,'Workbook':file['name'],'Status':'Needs review','Reason':str(exc)})
+            except Exception as exc:report.append({'Hotel':name,'Workbook':'','Status':'Needs review','Reason':str(exc)})
+            progress.progress((index+1)/len(selected),text=name)
+        st.session_state['annual_audit_scan']={'plans':plans,'report':report}
+        st.session_state['annual_audit_fingerprint']=fingerprint
+    scan=st.session_state.get('annual_audit_scan')
+    if scan:
+        report=scan['report'];st.dataframe(report,hide_index=True,use_container_width=True)
+        st.download_button('Download audit results',_annual_audit_csv(report),file_name='rob_setup_audit.csv',mime='text/csv',key='annual_audit_report_download')
+        plans=scan['plans'];eligible=[key for key,p in plans.items() if p['changes']]
+        choices=st.multiselect('Workbooks approved for the proposed fixes',eligible,default=eligible,
+            format_func=lambda key:plans[key]['hotel']+' — '+plans[key]['name']+f' ({len(plans[key]["changes"])} fixes)',key='annual_audit_apply_choices_'+fingerprint[:12])
+        st.caption('Only Fix proposed items are applied. Reference-comparison flags never apply changes. Other formulas, formatting, budget inputs and workbook tabs are retained. Workbooks changed since the scan must be scanned again.')
+        if st.button('Apply reviewed fixes to Drive',disabled=not choices,key='annual_audit_apply'):
+            results,undo=_annual_audit_apply_files(get_drive_service(),plans,choices)
+            st.session_state['annual_audit_undo']=undo;st.session_state['annual_audit_apply_results']=results
+            st.session_state.pop('annual_audit_scan',None);st.dataframe(results,hide_index=True,use_container_width=True)
+        if eligible and st.button('Prepare corrected copies for download',key='annual_audit_prepare_download'):
+            archive=io.BytesIO()
+            with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as z:
+                for index,key in enumerate(eligible):
+                    plan=plans[key];safe=re.sub(r'[^A-Za-z0-9_. -]','_',plan['name'])
+                    z.writestr(f'{index+1:03d}_{safe}',_annual_audit_patch(plan['raw'],plan['changes'],plan['storage']))
+            st.session_state['annual_audit_download']=(fingerprint,archive.getvalue())
+        cached=st.session_state.get('annual_audit_download')
+        if cached and cached[0]==fingerprint:
+            st.download_button('Download corrected copies instead',cached[1],file_name='audited_rob_copies.zip',mime='application/zip',key='annual_audit_copies_download')
+    undo=st.session_state.get('annual_audit_undo',{})
+    if undo and st.button('Undo last audit changes',key='annual_audit_undo_go'):
+        results=[];service=get_drive_service()
+        for file_id,item in list(undo.items()):
+            try:
+                if hashlib.sha256(drive_download(service,file_id)).hexdigest()!=item['after_sha256']:raise ValueError('Workbook changed after the audit; newer edits were retained.')
+                drive_upload(service,file_id,item['raw'],item['name']);undo.pop(file_id);status='Restored'
+            except Exception as exc:status='Not restored: '+str(exc)
+            results.append({'Workbook':item['name'],'Status':status})
+        st.dataframe(results,hide_index=True,use_container_width=True)
+
+
 def _annual_name_key(name):
     value = str(name or '').strip().casefold()
     value = re.sub(r'^([a-m])\s*[:.\-]\s*', r'\1 ', value)
@@ -13684,29 +14734,37 @@ def _annual_rob_year(raw, name):
     return year
 
 
-def _annual_roll_rob_master(raw, name, target_year):
-    wb = _annual_rob_bytes(raw, name)
-    source_year = _annual_rob_year(raw, name)
-    if source_year != target_year - 1:
-        raise ValueError(f'Fallback ROB tracks {source_year}; expected {target_year - 1}.')
-    # Preserve financial inputs, formulas, styles and all I/J budget cells.
-    # Only literal as-of/comparison dates in the monthly B:E headers advance.
+def _annual_roll_rob_master(raw,name,target_year,clear_inputs=True):
+    wb=_annual_rob_bytes(raw,name)
+    source_year=_annual_rob_year(raw,name)
+    if source_year!=target_year-1 and not re.search(r'(?<!\d)'+str(target_year-1)+r'(?!\d)',name):
+        raise ValueError(f'Fallback ROB tracks {source_year}; expected {target_year-1}.')
+    original={(ws.title,cell.coordinate):cell.value for ws in wb.worksheets for row in ws for cell in row if not isinstance(cell,openpyxl.cell.cell.MergedCell)}
+    cleanup=_annual_master_cleanup_plan(raw,name,require_master=False) if clear_inputs else {'changes':[]}
+    for change in cleanup['changes']:
+        if change.get('kind')=='input':wb[change['sheet']][change['cell']].value=None
     for sheet_name in ROB_SHEETS:
-        if sheet_name not in wb.sheetnames:
-            continue
-        ws = wb[sheet_name]
-        for row in set(_rob_month_header_rows(ws).values()) | {4}:
-            for col in range(2, 6):
-                cell = ws.cell(row, col)
-                value = cell.value
-                if isinstance(value, (datetime.date, datetime.datetime)):
-                    year = value.year + 1
-                    cell.value = value.replace(year=year, day=min(value.day,
-                        calendar.monthrange(year, value.month)[1]))
-    _set_rob_year_headers(wb, target_year)
-    out = io.BytesIO()
-    wb.save(out)
-    return out.getvalue()
+        if sheet_name not in wb.sheetnames:continue
+        ws=wb[sheet_name]
+        for row in set(_rob_month_header_rows(ws).values())|{4}:
+            for col in range(2,6):
+                value=ws.cell(row,col).value
+                if isinstance(value,(datetime.date,datetime.datetime)):
+                    year=value.year+1
+                    ws.cell(row,col).value=value.replace(year=year,day=min(value.day,calendar.monthrange(year,value.month)[1]))
+    _set_rob_year_headers(wb,target_year)
+    changes=[]
+    for (sheet,coordinate),old in original.items():
+        cell=wb[sheet][coordinate]
+        # Existing formulas and I/J budget contents remain exactly as supplied.
+        if is_formula(old) or cell.column in (9,10):continue
+        value=cell.value
+        if value==old:continue
+        if isinstance(value,(datetime.date,datetime.datetime)):value=openpyxl.utils.datetime.to_excel(value,wb.epoch)
+        changes.append({'sheet':sheet,'cell':coordinate,'old':old,'new':value})
+    changes += [change for change in cleanup['changes'] if change.get('kind')=='tab_color']
+    rolled=_annual_audit_patch(raw,changes)
+    return _annual_prepare_rob_master_copy(rolled,name,target_year,clear_inputs=clear_inputs)
 
 
 def _annual_master_rank(file):
@@ -13717,7 +14775,7 @@ def _annual_master_rank(file):
             str(file.get('modifiedTime', '')), str(file.get('id', '')))
 
 
-def _annual_choose_sources(service, files, direct_files, target_year=2027, need_rob=True, need_forecast=True):
+def _annual_choose_sources(service, files, direct_files, target_year=2027, need_rob=True, need_forecast=True, clear_fallback_inputs=True):
     selected = {}
     if need_rob:
         candidates = sorted([f for f in files if f.get('mimeType') in _ANNUAL_EXCEL_MIMES
@@ -13726,8 +14784,11 @@ def _annual_choose_sources(service, files, direct_files, target_year=2027, need_
         for file in candidates:
             try:
                 raw = drive_download(service, file['id'])
-                if _annual_rob_year(raw, file['name']) == target_year:
-                    selected['ROB'] = dict(file, preparation='Copy existing 2027 ROB unchanged')
+                _annual_rob_year(raw,file['name'])
+                if (re.search(r'(?<!\d)'+str(target_year)+r'(?!\d)',file['name']) or
+                    (not re.search(r'(?<!\d)20\d{2}(?!\d)',file['name']) and _annual_rob_year(raw,file['name'])==target_year)):
+                    selected['ROB'] = dict(file,preparation=('Copy 2027 ROB; blank rooms/revenue and GNPU inputs; set GNPU ADR and approved footer/header formulas; preserve budget figures and formatting' if clear_fallback_inputs else 'Copy existing 2027 ROB with approved footer/header formulas; retain inputs and budgets'))
+                    selected['ROB']['prepared_bytes']=_annual_prepare_rob_master_copy(raw,file['name'],target_year,clear_inputs=clear_fallback_inputs)
                     break
             except Exception:
                 continue
@@ -13739,8 +14800,8 @@ def _annual_choose_sources(service, files, direct_files, target_year=2027, need_
             for file in sorted(fallback.values(), key=_annual_master_rank, reverse=True):
                 try:
                     raw = drive_download(service, file['id'])
-                    prepared = _annual_roll_rob_master(raw, file['name'], target_year)
-                    selected['ROB'] = dict(file, preparation='Advance 2026 master year/date headers; preserve budgets',
+                    prepared = _annual_roll_rob_master(raw,file['name'],target_year,clear_inputs=clear_fallback_inputs)
+                    selected['ROB'] = dict(file, preparation=('Advance 2026 year/date headers; blank Revenue/Room Nights B:E; set blank GNPU inputs and ADR formula; clear tab colors; repair approved footer/header formulas; preserve budget figures' if clear_fallback_inputs else 'Advance 2026 master year/date headers; preserve inputs and budgets'),
                                            prepared_bytes=prepared)
                     break
                 except Exception:
@@ -16026,7 +17087,7 @@ def _annual_hotel_folder_context(service, hotel_id, hotel_name, folder_override=
     return revenue,hotel,source_direct,old,year_folder,list(items.values())
 
 
-def annual_revenue_setup(service, drive_id=None, execute=False, hotel_id=None, hotel_name=None, folder_override=None):
+def annual_revenue_setup(service, drive_id=None, execute=False, hotel_id=None, hotel_name=None, folder_override=None,clear_fallback_inputs=True):
     """Idempotently prepare one hotel's 2027 tree and two top-level masters."""
     if hotel_name and not _annual_active_hotel(hotel_name):
         return [{'Hotel':hotel_name,'Item':'Setup','Status':'Excluded — sold property','Source':''}]
@@ -16077,7 +17138,7 @@ def annual_revenue_setup(service, drive_id=None, execute=False, hotel_id=None, h
         else:
             missing[kind] = True
     selected = _annual_choose_sources(service, sources, direct, need_rob='ROB' in missing,
-                                       need_forecast='Forecast' in missing)
+                                       need_forecast='Forecast' in missing,clear_fallback_inputs=clear_fallback_inputs)
     if execute and revenue is not None:
         year_folder, made = _annual_ensure_folder(service,revenue['id'],year_name)
     else:
@@ -16135,9 +17196,15 @@ def annual_revenue_setup(service, drive_id=None, execute=False, hotel_id=None, h
 
 
 def render_annual_revenue_setup():
+    setup_tab,audit_tab=st.tabs(['Folders & masters','Setup audit'])
+    with setup_tab:_render_annual_folder_setup()
+    with audit_tab:_render_annual_rob_audit()
+
+
+def _render_annual_folder_setup():
     with st.container(border=True):
         st.subheader('2027 folders & ROB / Forecast masters')
-        st.caption('Setup version: 27')
+        st.caption('Setup version: 31')
         st.caption('Creates missing year/month folders plus M. Ancillary Revenue Files. '
                    'Each hotel gets one ROB and one Forecast master in its 2027 Revenue Reports folder. '
                    'It also adds the blank Goal Sheet and Call Agenda in each ancillary folder. '
@@ -16179,6 +17246,7 @@ def render_annual_revenue_setup():
                         overrides[hotel_id]=chosen
                         st.link_button('Open '+options[hotel_id]+' reporting folder',
                             'https://drive.google.com/drive/folders/'+chosen)
+        clear_fallback=st.checkbox('Start new ROB masters with blank room/revenue inputs and uncolored week tabs',value=True,key='annual_2027_clear_inputs',help='Revenue and Room Nights B:E are cleared on new masters. GNPU room nights and revenue are blank, with ADR calculated underneath. Approved current-year comparison and year/header formulas are repaired. Budget figures and formatting are retained. Use Setup audit for existing masters.')
         preview = st.button('Preview 2027 setup',disabled=not selected,key='annual_2027_preview')
         execute = st.button('Create missing 2027 folders and masters',disabled=not selected,
                             type='primary',key='annual_2027_create')
@@ -16187,7 +17255,7 @@ def render_annual_revenue_setup():
             progress = st.progress(0)
             for index,hotel_id in enumerate(selected):
                 try:
-                    results.extend(annual_revenue_setup(service,execute=execute,hotel_id=hotel_id,hotel_name=options[hotel_id],folder_override=overrides.get(hotel_id)))
+                    results.extend(annual_revenue_setup(service,execute=execute,hotel_id=hotel_id,hotel_name=options[hotel_id],folder_override=overrides.get(hotel_id),clear_fallback_inputs=clear_fallback))
                 except Exception as exc:
                     results.append({'Hotel':options[hotel_id],'Item':'Setup','Status':'Skipped / error','Source':str(exc)})
                 progress.progress((index+1)/len(selected),text=options[hotel_id])
