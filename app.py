@@ -13741,52 +13741,10 @@ def _annual_audit_header_column(wb,ws,heading):
     return matches[0]
 
 
-def _annual_audit_expression(expression):
-    from openpyxl.formula import Tokenizer
-    expression=str(expression or '').strip().lstrip('=')
-    refs=[]
-    def token(match):refs.append(match.group(1));return '_ARREF'+str(len(refs)-1)
-    probe=re.sub(r'\{([^{}]+)\}',token,expression)
-    if not refs or '{' in probe or '}' in probe:raise ValueError('Use labelled references such as {Revenue} and {Room Nights}.')
-    allowed={'SUM','AVERAGE','MIN','MAX','IFERROR','IF','AND','OR','NOT','ABS','ROUND','COUNT','COUNTA'}
-    try:tokens=Tokenizer('='+probe).items
-    except Exception as exc:raise ValueError('The labelled formula is not valid Excel syntax.') from exc
-    stack=[]
-    for item in tokens:
-        if item.type in ('FUNC','PAREN'):
-            if item.subtype=='OPEN':stack.append(item.type)
-            elif item.subtype=='CLOSE':
-                if not stack or stack.pop()!=item.type:raise ValueError('Unbalanced formula parentheses.')
-        if item.type=='OPERAND' and item.subtype=='ERROR':raise ValueError('An Excel error literal is not a formula input.')
-        if item.type=='FUNC' and item.subtype=='OPEN' and item.value[:-1].upper() not in allowed:raise ValueError('Unsupported formula function: '+item.value[:-1])
-        if item.type=='OPERAND' and item.subtype=='RANGE' and item.value not in {'_ARREF'+str(i) for i in range(len(refs))}:raise ValueError('Use labels inside braces rather than cell addresses or external references.')
-        if item.type in ('ARRAY','OP_POST','OPERATOR-POSTFIX'):raise ValueError('Array and spill expressions are not supported by cell rules.')
-    if stack or not tokens or tokens[-1].type in ('OP_IN','OP_PRE','OPERATOR-INFIX','OPERATOR-PREFIX','SEP'):raise ValueError('The formula is incomplete.')
-    if any(word in probe for word in ('[',']','!')):raise ValueError('External references must not appear in a rule expression.')
-    return expression,refs
 
 
-def _annual_audit_preset(instruction):
-    text=re.split(r'\b(?:should|must|equals?|is|needs?|to)\b',_annual_audit_label(instruction),maxsplit=1)[0]
-    if 'pickup' in text or 'pick up' in text:return 'pickup wow','{Revenue} - {Revenue|previous week}'
-    if ('adr' in text or 'average daily rate' in text) and ('perm' in text or 'permanent' in text):return 'perm adr','IFERROR({Perm Rm Rev} / {Perm Rms Sold},0)'
-    if ('adr' in text or 'average daily rate' in text) and 'group' in text:return 'group rm adr','IFERROR({Group Rm Rev} / {Group Rms Sold},0)'
-    if 'adr' in text or 'average daily rate' in text:return 'adr','IFERROR({Revenue} / {Room Nights},0)'
-    raise ValueError('Choose a rule template or enter the target row and labelled calculation below. This instruction was not interpreted automatically.')
 
 
-def _annual_audit_rule(rule):
-    out=dict(rule);out['target']=_annual_audit_label(out.get('target'))
-    out['section']=out.get('section','monthly')
-    if out['section'] not in ('monthly','total','group_total','npu','adjusted','comparison'):raise ValueError('Unknown ROB table section.')
-    if not out['target']:raise ValueError('Specify the target row label.')
-    out['expression'],_= _annual_audit_expression(out.get('expression'))
-    if out.get('column_mode','tracked') not in ('tracked','all_years','year','header'):raise ValueError('Unknown column selection.')
-    out['months']=[int(m) for m in out.get('months',range(1,13))]
-    out['weeks']=[int(w) for w in out.get('weeks',range(1,7))]
-    if not out['months'] or any(m not in range(1,13) for m in out['months']):raise ValueError('Select valid reporting months.')
-    if not out['weeks'] or any(w not in range(1,7) for w in out['weeks']):raise ValueError('Select valid ROB weeks.')
-    return out
 
 
 def _annual_audit_formula_key(value,sheet):
@@ -13809,65 +13767,8 @@ def _annual_audit_formula_key(value,sheet):
     return text
 
 
-def _annual_audit_previous_ref(wb,ws,month,year):
-    # Locate the hidden baseline table by its own title, month labels and year headings.
-    hits=[]
-    for row in ws.iter_rows(min_row=1,max_row=min(ws.max_row,100),max_col=min(ws.max_column,70)):
-        for cell in row:
-            label=str(cell.value or '').lower()
-            if 'week 1 previous' in label or ('calculation only' in label and 'week' in label):hits.append((cell.row,cell.column))
-    if len(hits)!=1:raise ValueError('Week 1 Previous table was not uniquely identified.')
-    hr,hc=hits[0];matches=[]
-    for col in range(max(1,hc-5),min(ws.max_column,hc+10)+1):
-        month_rows=[r for r in range(hr+1,min(ws.max_row,hr+40)+1) if str(ws.cell(r,col).value or '').strip().lower() in (calendar.month_abbr[month].lower(),calendar.month_name[month].lower())]
-        if len(month_rows)!=1:continue
-        for yr in range(hr,min(ws.max_row,hr+10)+1):
-            for yc in range(col+1,min(ws.max_column,col+8)+1):
-                if _annual_audit_header_value(wb,ws,yr,yc)==year:matches.append(ws.cell(month_rows[0],yc).coordinate)
-    matches=list(dict.fromkeys(matches))
-    if len(matches)!=1:raise ValueError(f'Week 1 Previous {calendar.month_abbr[month]} / {year} was not uniquely identified.')
-    return matches[0]
 
 
-def _annual_audit_resolve(wb,ws,month,col,token,weeks,blocks):
-    parts=[part.strip() for part in token.split('|')];label=_annual_audit_label(parts.pop(0));source=ws;source_month=month;source_col=col
-    previous=False
-    for part in parts:
-        normalized=_annual_audit_label(part)
-        if normalized=='previous week':previous=True
-        elif normalized=='same week':continue
-        elif normalized in ('previous year','stly','tracked year'):
-            years=_annual_audit_columns(wb,source);base=years.get(source_col,max(years.values()))
-            wanted=max(years.values()) if normalized=='tracked year' else base-1
-            candidates=[c for c,y in years.items() if y==wanted]
-            if len(candidates)!=1:raise ValueError('Reference year is missing or ambiguous: '+part)
-            source_col=candidates[0]
-        elif re.fullmatch(r'20\d{2}',part):
-            candidates=[c for c,y in _annual_audit_columns(wb,source).items() if y==int(part)]
-            if len(candidates)!=1:raise ValueError('Reference year is missing or ambiguous: '+part)
-            source_col=candidates[0]
-        elif normalized.startswith('header '):source_col=_annual_audit_header_column(wb,source,part[7:])
-        elif normalized in [calendar.month_abbr[m].lower() for m in range(1,13)]+[calendar.month_name[m].lower() for m in range(1,13)]:
-            source_month=next(m for m in range(1,13) if normalized in (calendar.month_abbr[m].lower(),calendar.month_name[m].lower()))
-        else:raise ValueError('Unknown labelled-reference qualifier: '+part)
-    if previous:
-        number=next(k for k,v in weeks.items() if v==ws.title)
-        year=_annual_audit_columns(wb,ws).get(source_col)
-        if year is None:raise ValueError('Previous-week references require a revenue-year column.')
-        if number==1:
-            if label!='revenue':raise ValueError('Week 1 Previous supports Revenue baselines; other Week 1 metrics need an explicit rule.')
-            return _annual_audit_previous_ref(wb,ws,source_month,year)
-        if number-1 not in weeks:raise ValueError('The immediately preceding week tab is missing.')
-        source=wb[weeks[number-1]]
-        years=[c for c,y in _annual_audit_columns(wb,source).items() if y==year]
-        if len(years)!=1:raise ValueError('The previous week has no unique matching year.')
-        source_col=years[0]
-    source_blocks=blocks.setdefault(source.title,_annual_audit_blocks(source))
-    rows=source_blocks.get(source_month,{}).get('labels',{}).get(label,[])
-    if len(rows)!=1:raise ValueError(f'{source.title}: {calendar.month_abbr[source_month]} / {label} matched {len(rows)} rows.')
-    cell=source.cell(rows[0],source_col)
-    if isinstance(cell,openpyxl.cell.cell.MergedCell):raise ValueError('Reference points inside a merged cell.')
-    return cell.coordinate if source.title==ws.title else "'"+source.title.replace("'","''")+"'!"+cell.coordinate
 
 
 def _annual_audit_formula_storage(raw,wb):
@@ -13932,146 +13833,10 @@ def _annual_audit_cycles(wb,changes):
     return errors
 
 
-def _annual_audit_footer_table(wb,ws,section,year):
-    """Resolve footer tables by their section headings and metric labels."""
-    blocks=_annual_audit_blocks(ws);main=min(b['header'] for b in blocks.values());years=_annual_audit_columns(wb,ws)
-    headings={_annual_audit_label(_annual_audit_header_value(wb,ws,main,c)):c for c in range(1,min(ws.max_column,30)+1) if _annual_audit_header_value(wb,ws,main,c) is not None}
-    _,concepts=_annual_reference_keys(ws)
-    if section in ('total','group_total'):
-        key='total' if section=='total' else 'total group'
-        rows={metric:concepts[('summary',key,metric)] for metric in ('revenue','room nights','adr') if ('summary',key,metric) in concepts}
-        if len(rows)!=3:raise ValueError('Annual total metric labels are missing or ambiguous.')
-        return {'rows':rows,'years':years,'headings':headings}
-    labels={'npu':('groups npu',),'adjusted':('total ytd minus groups npu',),
-            'comparison':('current vs budget w npu groups','current vs budget w o npu groups','current vs budget without npu groups')}
-    if section not in labels:raise ValueError('Unknown footer section.')
-    matches=[(cell.row,cell.column) for row in ws.iter_rows(max_row=min(ws.max_row,350),max_col=min(ws.max_column,30)) for cell in row if _annual_audit_label(cell.value) in labels[section]]
-    if len(matches)!=1:raise ValueError('Footer section heading is missing or ambiguous: '+section)
-    r,c=matches[0];rows={metric:r+i for i,metric in enumerate(('revenue','room nights','adr'),2)}
-    local={_annual_audit_label(_annual_audit_header_value(wb,ws,r+1,col)):col for col in (c,c+1)}
-    return {'rows':rows,'years':{} if section=='comparison' else {c:year,c+1:year-1},'headings':local}
 
 
-def _annual_audit_footer_rule_plan(wb,raw,name,rule,year,storage):
-    rows=[];changes=[];section=rule['section']
-    aliases={'annual totals':'total','annual group totals':'group_total','groups npu totals':'npu','adjusted totals':'adjusted','npu comparisons':'comparison',
-             'total':'total','group total':'group_total','npu':'npu','adjusted':'adjusted','comparison':'comparison'}
-    def columns(table,mode,heading='',wanted=year):
-        if mode=='header':out=[c for h,c in table['headings'].items() if h==_annual_audit_label(heading)]
-        elif mode=='all_years':out=list(table['years'])
-        else:out=[c for c,y in table['years'].items() if y==wanted]
-        if not out or (mode!='all_years' and len(out)!=1):raise ValueError('Footer column heading/year is missing or ambiguous.')
-        return out
-    for week,sheet in _annual_audit_weeks(wb).items():
-        if week not in rule['weeks']:continue
-        ws=wb[sheet];entry={'Rule':rule.get('name','Footer formula'),'Sheet':sheet,'Month':'Footer','Cell':'','Current':'','Proposed':'','Status':'Needs review','Reason':''}
-        try:
-            table=_annual_audit_footer_table(wb,ws,section,year)
-            if rule['target'] not in table['rows']:raise ValueError('Use Revenue, Room Nights or ADR for a footer metric row.')
-            for col in columns(table,rule.get('column_mode','tracked'),rule.get('heading',''),int(rule.get('year',year)) if rule.get('column_mode')=='year' else year):
-                target=ws.cell(table['rows'][rule['target']],col);item=dict(entry,Cell=target.coordinate,Current=str(target.value) if target.value is not None else '')
-                try:
-                    def resolve(match):
-                        parts=[p.strip() for p in match.group(1).split('|')];metric=_annual_audit_label(parts.pop(0));source_section=section;selection=None
-                        for qualifier in parts:
-                            label=_annual_audit_label(qualifier)
-                            if label in aliases:source_section=aliases[label]
-                            elif label in ('tracked year','previous year','stly') or re.fullmatch(r'20\d{2}',label) or label.startswith('header '):selection=qualifier
-                            else:raise ValueError('Unsupported footer reference qualifier: '+qualifier)
-                        source=_annual_audit_footer_table(wb,ws,source_section,year)
-                        if metric not in source['rows']:raise ValueError('Footer reference metric is missing: '+metric)
-                        if selection:
-                            label=_annual_audit_label(selection)
-                            if label.startswith('header '):source_col=columns(source,'header',selection[7:])[0]
-                            else:
-                                wanted=int(label) if label.isdigit() else year-1 if label in ('previous year','stly') else year
-                                source_col=columns(source,'year',wanted=wanted)[0]
-                        elif source_section==section:source_col=col
-                        else:raise ValueError('Select a year or header when referencing another footer table.')
-                        return ws.cell(source['rows'][metric],source_col).coordinate
-                    proposed='='+re.sub(r'\{([^{}]+)\}',resolve,rule['expression']);item['Proposed']=proposed
-                    store=storage[sheet];protected=target.coordinate not in store.get('shared',{}) and (target.coordinate in store['protected'] or any(c1<=col<=c2 and r1<=target.row<=r2 for c1,r1,c2,r2 in store['ranges']))
-                    if isinstance(target,openpyxl.cell.cell.MergedCell) or protected:raise ValueError('Merged/array/table formula needs full-range review.')
-                    if _annual_audit_formula_key(target.value,sheet)==_annual_audit_formula_key(proposed,sheet):item['Status']='Correct'
-                    elif target.value not in (None,'') and not is_formula(target.value) and not rule.get('replace_values'):item['Status']='Manual value — retained'
-                    else:
-                        item['Status']='Fix proposed';changes.append({'sheet':sheet,'cell':target.coordinate,'old':target.value,'new':proposed,'kind':'footer_rule'})
-                except (ValueError,KeyError) as exc:item['Reason']=str(exc)
-                rows.append(item)
-        except (ValueError,KeyError) as exc:entry['Reason']=str(exc);rows.append(entry)
-    return {'rows':rows,'changes':changes}
 
 
-def _annual_audit_plan(raw,name,rules,tracked_year=2027):
-    wb=_annual_rob_bytes(raw,name);weeks=_annual_audit_weeks(wb);blocks={};storage=_annual_audit_formula_storage(raw,wb)
-    rows=[];changes={};expectations={};conflicts=set()
-    for rule_index,raw_rule in enumerate(rules):
-        rule=_annual_audit_rule(raw_rule)
-        if rule['section']!='monthly':
-            sub=_annual_audit_footer_rule_plan(wb,raw,name,rule,tracked_year,storage)
-            rows+=sub['rows']
-            for entry in sub['rows']:
-                if not entry['Cell'] or not entry['Proposed'] or entry['Status']=='Needs review':continue
-                key=(entry['Sheet'],entry['Cell']);proposed=entry['Proposed']
-                if key in expectations and _annual_audit_formula_key(expectations[key],key[0])!=_annual_audit_formula_key(proposed,key[0]):conflicts.add(key)
-                expectations[key]=proposed
-            for change in sub['changes']:changes[(change['sheet'],change['cell'])]=change
-            continue
-        for week,sheet in weeks.items():
-            if week not in rule['weeks']:continue
-            ws=wb[sheet]
-            try:
-                table=blocks.setdefault(sheet,_annual_audit_blocks(ws));years=_annual_audit_columns(wb,ws)
-                mode=rule.get('column_mode','tracked')
-                if mode=='all_years':columns=list(years)
-                elif mode=='header':columns=[_annual_audit_header_column(wb,ws,rule.get('heading',''))]
-                else:columns=[c for c,y in years.items() if y==int(rule.get('year',tracked_year) if mode=='year' else tracked_year)]
-                if not columns:raise ValueError('The requested year column is missing.')
-                if mode!='all_years' and len(columns)!=1:raise ValueError('The requested year column is ambiguous.')
-            except ValueError as exc:
-                rows.append({'Rule':rule.get('name',rule['target']),'Sheet':sheet,'Month':'','Cell':'','Current':'','Proposed':'','Status':'Needs review','Reason':str(exc)});continue
-            for month in rule['months']:
-                for col in columns:
-                    entry={'Rule':rule.get('name',rule['target']),'Sheet':sheet,'Month':calendar.month_abbr[month],'Cell':'','Current':'','Proposed':'','Status':'Needs review','Reason':''}
-                    try:
-                        locations=table.get(month,{}).get('labels',{}).get(rule['target'],[])
-                        if len(locations)!=1:raise ValueError(f'Target row {rule["target"]!r} matched {len(locations)} rows.')
-                        target=ws.cell(locations[0],col);entry['Cell']=target.coordinate;entry['Current']=str(target.value) if target.value is not None else ''
-                        if isinstance(target,openpyxl.cell.cell.MergedCell):raise ValueError('Target lies inside a merged cell.')
-                        store=storage[sheet]
-                        if target.coordinate in store['protected'] or any(c1<=col<=c2 and r1<=target.row<=r2 for c1,r1,c2,r2 in store['ranges']):raise ValueError('Shared, array or table formula requires a full-range review; cell repair was skipped.')
-                        expression=rule['expression']
-                        proposed='='+re.sub(r'\{([^{}]+)\}',lambda m:_annual_audit_resolve(wb,ws,month,col,m.group(1),weeks,blocks),expression)
-                        entry['Proposed']=proposed
-                        key=(sheet,target.coordinate)
-                        if key in expectations and _annual_audit_formula_key(expectations[key],sheet)!=_annual_audit_formula_key(proposed,sheet):
-                            conflicts.add(key);raise ValueError('Conflicting rules propose different formulas for this cell.')
-                        expectations[key]=proposed
-                        # Resolve a direct target reference before writing a circular formula.
-                        from openpyxl.formula import Tokenizer
-                        for item in Tokenizer(proposed).items:
-                            reference=item.value.replace('$','').replace("'",'')
-                            if item.type=='OPERAND' and item.subtype=='RANGE' and reference in (target.coordinate,sheet+'!'+target.coordinate):raise ValueError('The proposed rule references its own target cell.')
-                        if _annual_audit_formula_key(target.value,sheet)==_annual_audit_formula_key(proposed,sheet):entry['Status']='Correct'
-                        elif target.value not in (None,'') and not is_formula(target.value) and not rule.get('replace_values',False):entry['Status']='Manual value — retained';entry['Reason']='Enable replacing manual values only if this cell must contain a formula.'
-                        else:
-                            entry['Status']='Fix proposed';key=(sheet,target.coordinate)
-                            prior=changes.get(key)
-                            if prior and _annual_audit_formula_key(prior['new'],sheet)!=_annual_audit_formula_key(proposed,sheet):
-                                prior['blocked']=True;raise ValueError('Two rules propose different formulas for this cell.')
-                            changes[key]={'sheet':sheet,'cell':target.coordinate,'old':target.value,'new':proposed,'rule':rule.get('name',rule['target']),'blocked':bool(prior and prior.get('blocked'))}
-                    except (ValueError,KeyError) as exc:entry['Reason']=str(exc)
-                    rows.append(entry)
-    for entry in rows:
-        if (entry['Sheet'],entry['Cell']) in conflicts or changes.get((entry['Sheet'],entry['Cell']),{}).get('blocked'):
-            entry['Status']='Needs review';entry['Reason']='Conflicting rules; no automatic change.'
-    candidates=[change for key,change in changes.items() if not change.get('blocked') and key not in conflicts]
-    circular=_annual_audit_cycles(wb,candidates)
-    for entry in rows:
-        key=(entry['Sheet'],entry['Cell'])
-        if key in circular:entry['Status']='Needs review';entry['Reason']=circular[key]
-    changes=[change for change in candidates if (change['sheet'],change['cell']) not in circular]
-    return {'name':name,'sha256':hashlib.sha256(raw).hexdigest(),'raw':raw,'rows':rows,'changes':changes,'storage':storage}
 
 
 def _annual_audit_patch(raw,changes,storage=None):
@@ -14343,14 +14108,12 @@ def _annual_master_cleanup_plan(raw,name,checks=None,require_master=True):
                 cell=ws.cell(row,col);value=cell.value
                 new=('=IFERROR('+get_column_letter(col)+str(rev[0])+'/'+get_column_letter(col)+str(rms[0])+',0)') if title.startswith('GNPU ADR') else None
                 if value==new or (value in (None,'') and new is None) or (is_formula(value) and is_formula(new) and _annual_audit_formula_key(value,ws.title)==_annual_audit_formula_key(new,ws.title)):continue
-                formula=is_formula(value) or cell.data_type=='f'
-                keep=formula and title=='Revenue / Room Nights inputs'
                 store=storage[ws.title]
                 blocked=isinstance(cell,openpyxl.cell.cell.MergedCell) or (cell.coordinate not in store.get('shared',{}) and (cell.coordinate in store['protected'] or any(c1<=col<=c2 and r1<=row<=r2 for c1,r1,c2,r2 in store['ranges'])))
                 rows.append({'Rule':title,'Sheet':ws.title,'Month':calendar.month_abbr[month],'Cell':cell.coordinate,'Current':str(value) if value is not None else '', 'Proposed':new or '',
-                             'Status':'Needs review' if blocked else 'Formula retained' if keep else 'Fix proposed',
-                             'Reason':'Shared/array/merged cell needs review.' if blocked else 'Revenue / Room Nights calculations are retained.' if keep else 'Approved GNPU layout: two blank inputs followed by revenue divided by room nights.' if 'GNPU' in title or 'Picked Up' in title else 'Clear carried-over input; budgets and other cells are unchanged.'})
-                if not keep and not blocked:changes.append({'sheet':ws.title,'cell':cell.coordinate,'old':value,'new':new,'kind':'input'})
+                             'Status':'Needs review' if blocked else 'Fix proposed',
+                             'Reason':'Shared/array/merged cell needs review.' if blocked else 'Approved GNPU layout: two blank inputs followed by revenue divided by room nights.' if 'GNPU' in title or 'Picked Up' in title else 'Clear carried-over input; budgets and other cells are unchanged.'})
+                if not blocked:changes.append({'sheet':ws.title,'cell':cell.coordinate,'old':value,'new':new,'kind':'input'})
         if 'colors' in checks and ws.sheet_properties.tabColor is not None:
             color=ws.sheet_properties.tabColor
             rows.append({'Rule':'Blank tab colors','Sheet':ws.title,'Month':'','Cell':'(tab color)','Current':str(color),'Proposed':'No color','Status':'Fix proposed','Reason':'Master week tabs start unreported.'})
@@ -14359,31 +14122,47 @@ def _annual_master_cleanup_plan(raw,name,checks=None,require_master=True):
 
 
 def _annual_prepare_rob_master_copy(raw,name,target_year=2027,clear_inputs=True):
-    checks=['npu_current','npu_table','monthly_percent','group_heading','years']+(['rooms','gnpu','colors'] if clear_inputs else [])
+    checks=['npu_table','monthly_percent','group_heading','years']+(['rooms','gnpu','colors'] if clear_inputs else [])
     plan=_annual_audit_combined_plan(raw,name,[],target_year,checks,require_master=False)
     return _annual_audit_patch(raw,plan['changes'],plan['storage'])
 
 
+def _annual_audit_check_labels():
+    return {'rooms':'Blank Revenue / Room Nights inputs in masters','gnpu':'Master GNPU: blank inputs and ADR formula','colors':'Remove master week-tab colors',
+        'monthly_percent':'Monthly current-year / last-year percentages (E/J)','npu_table':'NPU comparison headings, differences and percentages',
+        'group_heading':'Group NPU main heading links','years':'Reporting-year and footer heading links'}
+
+
+def _annual_defined_checks(checks):
+    if not isinstance(checks,(list,tuple,set)):raise ValueError('Select the defined ROB checks to run.')
+    known=_annual_audit_check_labels();out=[]
+    for check in checks:
+        # Older saved checklists split the current-year NPU fix out separately.
+        check='npu_table' if check=='npu_current' else check
+        if check not in known:raise ValueError('Unknown ROB check; only the listed, approved issues can be checked or fixed.')
+        if check not in out:out.append(check)
+    return out
+
+
 def _annual_audit_combined_plan(raw,name,rules,year,cleanup_checks=None,reference=None,require_master=True):
-    if rules:plan=_annual_audit_plan(raw,name,rules,year)
-    else:plan={'raw':raw,'name':name,'sha256':hashlib.sha256(raw).hexdigest(),'storage':_annual_audit_formula_storage(raw,None),'rows':[],'changes':[]}
-    if cleanup_checks:
-        clean=_annual_master_cleanup_plan(raw,name,cleanup_checks,require_master=require_master)
-        approved=_annual_approved_setup_plan(raw,name,year,cleanup_checks) if set(cleanup_checks)&{'years','npu_current','npu_table','monthly_percent','group_heading'} else {'rows':[],'changes':[]}
-        clean['rows']+=approved['rows'];clean['changes']+=approved['changes']
-        existing={(c['sheet'],c['cell']):c for c in plan['changes']};conflicts=set()
-        for change in clean['changes']:
-            key=(change['sheet'],change['cell'])
-            if key in existing and existing[key]['new']!=change['new']:conflicts.add(key)
-            else:existing[key]=change
-        plan['rows']+=clean['rows']
-        for row in plan['rows']:
-            if (row['Sheet'],row['Cell']) in conflicts:row['Status']='Needs review';row['Reason']='Cleanup and formula rules conflict; no automatic change.'
-        plan['changes']=[c for key,c in existing.items() if key not in conflicts]
-    if reference:
-        plan['rows']+=_annual_compare_reference(raw,name,reference['raw'],reference['sheet'],reference['columns'])
-        plan['rows']+=_annual_audit_footer_headings(raw,name)
+    if rules or reference:raise ValueError('Custom formulas and reference-based audits are disabled. Select only the defined ROB checks.')
+    checks=_annual_defined_checks(cleanup_checks or [])
+    plan={'raw':raw,'name':name,'sha256':hashlib.sha256(raw).hexdigest(),'storage':_annual_audit_formula_storage(raw,None),'rows':[],'changes':[],
+          'policy':'defined_rob_checks_v1','checks':checks,'reporting_year':int(year)}
+    if not checks:return plan
+    clean=_annual_master_cleanup_plan(raw,name,checks,require_master=require_master)
+    approved=_annual_approved_setup_plan(raw,name,year,checks) if set(checks)&{'years','npu_table','monthly_percent','group_heading'} else {'rows':[],'changes':[]}
+    plan['rows']=clean['rows']+approved['rows'];existing={};conflicts=set()
+    for change in clean['changes']+approved['changes']:
+        key=(change['sheet'],change['cell'])
+        if key in existing and existing[key]['new']!=change['new']:conflicts.add(key)
+        else:existing[key]=change
+    for row in plan['rows']:
+        if (row['Sheet'],row['Cell']) in conflicts:row['Status']='Needs review';row['Reason']='The proposed fixes conflict; this cell was skipped.'
+    plan['changes']=[change for key,change in existing.items() if key not in conflicts]
     return plan
+
+
 
 
 def _annual_reference_keys(ws):
@@ -14405,79 +14184,8 @@ def _annual_reference_keys(ws):
     return rows,inverse
 
 
-def _annual_compare_reference(raw,name,reference_bytes,reference_sheet='wk one',columns=None):
-    """Report-only reference comparison. Never turns differences into repair instructions."""
-    from openpyxl.formula import Tokenizer
-    source_book=_annual_rob_bytes(reference_bytes,'reference.xlsx');dest_book=_annual_rob_bytes(raw,name)
-    if reference_sheet not in source_book.sheetnames:raise ValueError('Reference tab is not present.')
-    source=source_book[reference_sheet];source_keys,_=_annual_reference_keys(source);columns=columns or list(range(7,14));report=[]
-    for _,sheet in _annual_audit_weeks(dest_book).items():
-        dest=dest_book[sheet];_,dest_keys=_annual_reference_keys(dest)
-        for sr in range(1,min(source.max_row,350)+1):
-            key=source_keys.get(sr);dr=dest_keys.get(key) if key and key[0] in ('header','metric') else sr
-            if dr is None:continue
-            for col in columns:
-                ref=source.cell(sr,col);cell=dest.cell(dr,col);a=ref.value;b=cell.value
-                if not is_formula(a) and not is_formula(b):continue
-                expected=a
-                if is_formula(a):
-                    parts=[]
-                    for token in Tokenizer(a).items:
-                        value=token.value
-                        if token.type=='OPERAND' and token.subtype=='RANGE' and '!' not in value:
-                            def remap(match):
-                                c=column_index_from_string(match.group(1).replace('$',''));r=int(match.group(2).replace('$',''))
-                                if c>13:return match.group(0)
-                                concept=source_keys.get(r)
-                                target=dest_keys.get(concept,r) if concept and not (concept[0] in ('summary','summary_header') and c>5) else r
-                                return match.group(1)+('$' if match.group(2).startswith('$') else '')+str(target)
-                            value=re.sub(r'(\$?[A-Z]+)(\$?\d+)',remap,value)
-                        parts.append(value)
-                    expected='='+''.join(parts)
-                same=is_formula(a) and is_formula(b) and _annual_audit_formula_key(expected,sheet)==_annual_audit_formula_key(b,sheet)
-                month=calendar.month_abbr[key[1]] if key and key[0] in ('header','metric') else ''
-                metric=key[2] if key and key[0] in ('metric','summary') else str(source.cell(sr,1).value or 'Footer / heading')
-                row={'Rule':'Reference comparison — report only','Sheet':sheet,'Month':month,'Cell':cell.coordinate,'Current':str(b) if b is not None else '',
-                     'Proposed':'','Status':'Reference difference','Reason':'','Reference cell':reference_sheet+'!'+ref.coordinate,'Reference formula/value':str(a) if a is not None else '',
-                     'Reference pattern at target':str(expected) if expected is not None else '','Row label':metric}
-                if not same:
-                    reason='Formula pattern differs from the reference.' if is_formula(a) and is_formula(b) else 'Formula versus value/blank difference; not automatically an error.'
-                    if col in (9,10) and is_formula(b) and re.match(r"^='?wk one'?![IJ]\d+$",b,re.I):reason='Later-week budget/month-end link to Week 1; structural difference, not an automatic error.'
-                    if not key or key[0] not in ('header','metric'):reason+=' Footer/right-side target position requires review; left-side total references are aligned by label.'
-                    row['Reason']=reason;report.append(dict(row))
-                if is_formula(b):
-                    for token in Tokenizer(b).items:
-                        if token.type=='OPERAND' and token.subtype=='RANGE' and re.fullmatch(r'\$?F\$?\d+',token.value) and dest[token.value.replace('$','')].value is None:
-                            extra=dict(row);extra.update(Status='Suspected blank-column reference',Reason='Formula uses blank '+token.value+'. '+('The same F-column reference is also present in the uploaded reference.' if is_formula(a) and re.search(r'\bF\d+',a) else 'Review against the intended tracked-year column.'))
-                            report.append(extra);break
-    return report
 
 
-def _annual_audit_footer_headings(raw,name):
-    wb=_annual_rob_bytes(raw,name);report=[]
-    for _,sheet in _annual_audit_weeks(wb).items():
-        ws=wb[sheet];year=max(_annual_audit_columns(wb,ws).values())
-        first=min(block['header'] for block in _annual_audit_blocks(ws).values())
-        for row in range(first+1,min(ws.max_row,250)+1):
-            for col in range(7,min(ws.max_column,13)+1):
-                label=_annual_audit_label(ws.cell(row,col).value)
-                if label in ('groups npu','group npu'):
-                    for yc,wanted in ((col,year),(col+1,year-1)):
-                        value=_annual_audit_header_value(wb,ws,row+1,yc)
-                        if isinstance(value,(int,float)) and 2000<=value<=2100 and value!=wanted:
-                            report.append({'Rule':'Footer headings — report only','Sheet':sheet,'Month':'','Cell':ws.cell(row+1,yc).coordinate,
-                                'Current':str(ws.cell(row+1,yc).value),'Proposed':'','Status':'Year heading mismatch',
-                                'Reason':f'Groups NPU heading is {value}; this ROB tracks {year}, so the current/STLY heading should be {wanted}. No automatic change.',
-                                'Reference cell':'','Reference formula/value':'','Reference pattern at target':'','Row label':'Groups NPU year heading'})
-                if label=='groups' and col==9:
-                    for yc in (9,10):
-                        current=_annual_audit_header_value(wb,ws,row+1,yc);main=_annual_audit_header_value(wb,ws,first,yc)
-                        if isinstance(current,str) and isinstance(main,str) and _annual_audit_label(current)!=_annual_audit_label(main):
-                            report.append({'Rule':'Footer headings — report only','Sheet':sheet,'Month':'','Cell':ws.cell(row+1,yc).coordinate,
-                                'Current':str(ws.cell(row+1,yc).value),'Proposed':'','Status':'Header consistency review',
-                                'Reason':f'Group-summary heading resolves to {current!r}; the main heading is {main!r}. Confirm the intended year; budget contents were not changed.',
-                                'Reference cell':'','Reference formula/value':'','Reference pattern at target':'','Row label':'Group-summary budget / month-end heading'})
-    return report
 
 
 def _annual_audit_files(service,hotel_id,hotel_name,year,scope,months,folder_override=None):
@@ -14522,6 +14230,8 @@ def _annual_audit_apply_files(service,plans,selected_ids):
     for file_id in selected_ids:
         plan=plans[file_id]
         try:
+            if plan.get('policy')!='defined_rob_checks_v1':raise ValueError('This preview predates the defined checks. Run the selected checks again before applying fixes.')
+            _annual_defined_checks(plan.get('checks',[]))
             live=drive_download(service,file_id)
             if hashlib.sha256(live).hexdigest()!=plan['sha256']:raise ValueError('Workbook changed since the audit. Scan again before applying fixes.')
             output=_annual_audit_patch(live,plan['changes'],plan['storage'])
@@ -14536,19 +14246,12 @@ def _annual_audit_apply_files(service,plans,selected_ids):
     return results,undo
 
 
-def _annual_audit_check_labels():
-    return {'rooms':'Blank Revenue / Room Nights inputs in masters','gnpu':'Master GNPU: blank inputs and ADR formula','colors':'Remove master week-tab colors',
-        'monthly_percent':'Monthly current-year / last-year percentages (E/J)','npu_table':'NPU comparison headings, budget differences and percentages',
-        'npu_current':'NPU comparisons use current-year adjusted totals','group_heading':'Group NPU main heading links','years':'Reporting-year and footer heading links'}
 
 
 def _annual_audit_profile_payload(profile):
     if not isinstance(profile,dict):raise ValueError('Invalid checklist.')
-    checks=profile.get('checks',[])
-    if not isinstance(checks,list) or any(c not in _annual_audit_check_labels() for c in checks):raise ValueError('Checklist contains unknown checks.')
-    rules=profile.get('rules',[])
-    if not isinstance(rules,list) or len(rules)>100:raise ValueError('A checklist supports up to 100 formula rules.')
-    out={'checks':checks,'rules':[_annual_audit_rule(r) for r in rules],
+    checks=_annual_defined_checks(profile.get('checks',[]))
+    out={'checks':checks,'rules':[],
          'hotel_ids':[str(k) for k in profile.get('hotel_ids',[])], 'year':int(profile.get('year',2027)),
          'scope':profile.get('scope','Masters only'),'file_months':[int(m) for m in profile.get('file_months',range(1,13))]}
     if out['year'] not in (2026,2027) or out['scope'] not in ('Masters only','Monthly ROBs only','Masters and monthly ROBs'):raise ValueError('Unknown checklist year or workbook scope.')
@@ -14586,157 +14289,83 @@ def _annual_audit_profiles_save(service,state,name,profile,username=''):
 
 def _annual_audit_load_profile_ui(profile,hotels):
     profile=_annual_audit_profile_payload(profile)
-    values={'annual_audit_cleanup_checks':profile['checks'],'annual_audit_rules':profile['rules'],
-            'annual_audit_hotels':[k for k in profile['hotel_ids'] if k in hotels],'annual_audit_year':profile['year'],
-            'annual_audit_scope':profile['scope'],'annual_audit_file_months':profile['file_months'],
-            'annual_audit_enabled_rules':[i for i,r in enumerate(profile['rules']) if r.get('enabled',True)]}
+    values={'annual_audit_cleanup_checks':profile['checks'],
+            'annual_audit_hotels':[key for key in profile['hotel_ids'] if key in hotels],'annual_audit_year':profile['year'],
+            'annual_audit_scope':profile['scope'],'annual_audit_file_months':profile['file_months']}
     for key,value in values.items():st.session_state[key]=value
     st.session_state.pop('annual_audit_scan',None)
     st.session_state.pop('annual_audit_editing',None)
     st.session_state.pop('annual_audit_edit_choice',None)
+    st.session_state.pop('annual_audit_rules',None)
+    st.session_state.pop('annual_audit_enabled_rules',None)
 
 
 def _render_annual_rob_audit():
     st.subheader('Selected ROB checks — Drive workbooks')
-    st.info('This runs only the checks and formula rules selected below. It does not certify that every formula, figure or workbook is correct. A scan is read-only; saving reviewed fixes is a separate action.')
-    st.caption('Workbooks are read directly from the selected hotels in Drive and fixes can be saved back there. No workbook download or reupload is required; reference comparison is optional.')
-    st.caption('Create rules using month, row labels and year/table headings. Scan first to see each proposed formula. '
-               'Missing or ambiguous labels and shared/array formulas are reported for review. Budgets are only targeted when you explicitly select their heading.')
-    if st.button('Load hotels for audit',key='annual_audit_load'):
+    st.info('This checks only the listed issues you select. It does not validate the entire workbook. Scan first, review the proposed fixes, then apply them directly to Drive.')
+    st.caption('No workbook downloads or uploads are needed. Budget figures and workbook formatting are preserved; year/header corrections change heading cells only. Input clearing and tab-color cleanup apply only to master templates.')
+    policy='defined_rob_checks_v1'
+    if st.session_state.get('annual_audit_ui_policy')!=policy:
+        for key in ('annual_audit_scan','annual_audit_download','annual_audit_rules','annual_audit_enabled_rules','annual_audit_editing','annual_audit_edit_choice'):
+            st.session_state.pop(key,None)
+        try:st.session_state['annual_audit_cleanup_checks']=_annual_defined_checks(st.session_state.get('annual_audit_cleanup_checks',[]))
+        except ValueError:st.session_state['annual_audit_cleanup_checks']=[]
+        st.session_state['annual_audit_ui_policy']=policy
+    if st.button('Load hotels for checks',key='annual_audit_load'):
         hotels=get_hotels_from_drive()
         st.session_state['annual_2027_hotels_v2']={folder_id:name for name,folder_id in hotels if folder_id and _annual_active_hotel(name)}
     hotels=st.session_state.get('annual_2027_hotels_v2',{})
     if not hotels:
-        st.info('Load hotels here or on Folders & masters to start an audit.');return
+        st.info('Load hotels here or on Folders & masters to start.');return
     if st.button('Load / refresh saved checklists from Drive',key='annual_checklist_refresh'):
         try:st.session_state['annual_checklist_store']=_annual_audit_profiles_load(get_drive_service())
         except Exception as exc:st.error(str(exc))
     store=st.session_state.get('annual_checklist_store')
     profiles=store['data']['profiles'] if store else {}
-    profile_name=st.selectbox('Saved checklist', ['(choose a checklist)']+list(profiles),key='annual_checklist_selected')
+    profile_name=st.selectbox('Saved checklist',['(choose a checklist)']+list(profiles),key='annual_checklist_selected')
     if profile_name in profiles and st.button('Load this checklist',key='annual_checklist_load'):
         _annual_audit_load_profile_ui(profiles[profile_name],hotels)
         st.session_state['annual_checklist_name']=profile_name
-        st.success('Checklist loaded. Review its checks and hotel selection below.')
-    if st.button('Load the approved ROB setup checks',key='annual_checklist_approved'):
+        st.success('Checklist loaded. Only the defined checks below will run; any older custom formula rules are ignored.')
+    if st.button('Select all approved ROB checks',key='annual_checklist_approved'):
         st.session_state['annual_audit_cleanup_checks']=list(_annual_audit_check_labels())
         st.session_state.pop('annual_audit_scan',None)
-    st.caption('Start with a saved checklist, explicitly load the approved setup checks, or choose the individual checks you need. No checks run just because this tab was opened.')
-    selected=st.multiselect('Hotels to audit',list(hotels),default=[],format_func=lambda k:hotels[k],key='annual_audit_hotels')
+    selected=st.multiselect('Hotels to check',list(hotels),default=[],format_func=lambda key:hotels[key],key='annual_audit_hotels')
     left,right=st.columns(2)
     with left:year=st.selectbox('Reporting year',[2027,2026],key='annual_audit_year')
-    with right:scope=st.selectbox('Workbooks to audit',['Masters only','Monthly ROBs only','Masters and monthly ROBs'],key='annual_audit_scope')
+    with right:scope=st.selectbox('Workbooks to check',['Masters only','Monthly ROBs only','Masters and monthly ROBs'],key='annual_audit_scope')
     file_months=st.multiselect('Monthly report files to include',list(range(1,13)),default=list(range(1,13)),format_func=lambda m:calendar.month_name[m],key='annual_audit_file_months') if scope!='Masters only' else list(range(1,13))
-    checks=st.multiselect('Checks to run',list(_annual_audit_check_labels()),default=[],format_func=lambda key:_annual_audit_check_labels()[key],key='annual_audit_cleanup_checks')
-    st.caption('Input clearing, GNPU layout and tab colors apply only to masters. Approved formula/year-heading checks also work on monthly ROBs. I/J budget figures and formatting are retained. Item 2 annual group comparisons remain on hold. Monthly percentages and the separate NPU comparison table use the approved rules.')
-    reference=None
-    compare=st.checkbox('Compare formulas with a reference workbook — report only',value=False,key='annual_audit_compare_enabled')
-    if compare:
-        reference_upload=st.file_uploader('Reference ROB workbook',type=['xlsx','xlsm'],key='annual_audit_reference_upload')
-        if reference_upload is not None:
-            reference_raw=reference_upload.getvalue()
-            try:
-                reference_book=_annual_rob_bytes(reference_raw,reference_upload.name)
-                reference_sheet=st.selectbox('Reference tab',reference_book.sheetnames,key='annual_audit_reference_sheet')
-                reference_cols=st.multiselect('Reference columns to compare',list(range(1,14)),default=list(range(7,14)),format_func=get_column_letter,key='annual_audit_reference_cols')
-                reference={'raw':reference_raw,'sheet':reference_sheet,'columns':reference_cols}
-                st.caption('Reference differences are flags only. They never create automatic fixes. Footer/right-side table differences require review; later-week budget links can be intentional.')
-            except Exception as exc:st.error('Could not open reference: '+str(exc))
-    st.markdown('**Reusable formula rules**')
-    st.caption('Add or edit label-based rules as your needs change, then save a named checklist. To replace a built-in formula expectation, deselect that built-in check and add your replacement rule here. A new report format or an unrecognized table layout can still need a code update.')
-    editable=st.session_state.get('annual_audit_rules',[])
-    if editable:
-        edit_index=st.selectbox('Rule to edit',list(range(len(editable))),format_func=lambda i:editable[i].get('name',editable[i]['target']),key='annual_audit_edit_choice')
-        if st.button('Edit this rule',key='annual_audit_edit'):
-            rule=editable[edit_index];st.session_state['annual_audit_editing']=edit_index
-            reverse_section={'monthly':'Monthly tables','total':'Annual totals','group_total':'Annual group totals','npu':'Groups NPU totals','adjusted':'Adjusted totals without NPU','comparison':'NPU comparisons'}
-            reverse_mode={'tracked':'Tracked year','all_years':'All revenue-year columns','year':'Specific year','header':'Column heading'}
-            for key,value in {'target':rule['target'],'expression':rule['expression'],'instruction':rule.get('instruction',''),'section':reverse_section[rule.get('section','monthly')],
-                'mode':reverse_mode[rule.get('column_mode','tracked')],'column_year':int(rule.get('year',year)),'heading':rule.get('heading',''),
-                'months':rule['months'],'weeks':rule['weeks'],'replace_values':rule.get('replace_values',False),'rule_name':rule.get('name','Formula rule')}.items():st.session_state['annual_audit_'+key]=value
-    editing=st.session_state.get('annual_audit_editing')
-    if editing is not None:
-        st.caption('Editing an existing rule. Save its changes below, or cancel editing.')
-        if st.button('Cancel rule editing',key='annual_audit_edit_cancel'):st.session_state.pop('annual_audit_editing',None);st.rerun()
-    instruction=st.text_area('Describe the formula issue',placeholder='Example: ADR in the 2027 column should be Revenue divided by Room Nights.',key='annual_audit_instruction')
-    if st.button('Use instruction as rule',key='annual_audit_interpret'):
-        try:
-            target,expression=_annual_audit_preset(instruction)
-            st.session_state['annual_audit_target']=target;st.session_state['annual_audit_expression']=expression
-        except ValueError as exc:st.info(str(exc))
-    presets={'ADR':('ADR','IFERROR({Revenue} / {Room Nights},0)'),
-             'Group ADR':('Group Rm ADR','IFERROR({Group Rm Rev} / {Group Rms Sold},0)'),
-             'Permanent ADR':('Perm ADR','IFERROR({Perm Rm Rev} / {Perm Rms Sold},0)'),
-             'Pickup week over week':('Pickup WoW','{Revenue} - {Revenue|previous week}')}
-    preset=st.selectbox('Rule template',list(presets),key='annual_audit_preset')
-    if st.button('Load selected rule template',key='annual_audit_preset_load'):
-        st.session_state['annual_audit_target'],st.session_state['annual_audit_expression']=presets[preset]
-    section_options={'Monthly tables':'monthly','Annual totals':'total','Annual group totals':'group_total','Groups NPU totals':'npu','Adjusted totals without NPU':'adjusted','NPU comparisons':'comparison'}
-    section=section_options[st.selectbox('Table to audit',list(section_options),key='annual_audit_section')]
-    target=st.text_input('Target row label',value='ADR',key='annual_audit_target')
-    expression=st.text_input('Expected calculation using labels',value='IFERROR({Revenue} / {Room Nights},0)',key='annual_audit_expression')
-    st.caption('Examples: {Revenue} / {Room Nights}; {Revenue} - {Revenue|previous week}; '
-               '{Revenue|previous year}; {Revenue|header 2026 Budget}. Optional month: {Revenue|January}. '
-               'For footer rules use Revenue, Room Nights or ADR, and select the footer table. Cross-table example: {Revenue|Adjusted totals|tracked year} - {Revenue|Annual totals|header 2027 Budget}. The instruction helper recognizes ADR and pickup patterns; custom calculations use the labelled expression.')
-    mode_label=st.selectbox('Column to check',['Tracked year','All revenue-year columns','Specific year','Column heading'],key='annual_audit_mode')
-    mode={'Tracked year':'tracked','All revenue-year columns':'all_years','Specific year':'year','Column heading':'header'}[mode_label]
-    specific_year=st.number_input('Column year',min_value=2000,max_value=2100,value=year,key='annual_audit_column_year') if mode=='year' else year
-    heading=st.text_input('Exact column/table heading',placeholder='2026 Budget',key='annual_audit_heading') if mode=='header' else ''
-    st.caption('These month/week choices belong to the new formula rule. Footer rules use all selected week tabs; month choices apply to monthly-table rules. Master cleanup checks cover all month sections and week tabs.')
-    months=st.multiselect('Month sections',list(range(1,13)),default=list(range(1,13)),format_func=lambda m:calendar.month_name[m],key='annual_audit_months')
-    weeks=st.multiselect('Week tabs',list(range(1,7)),default=list(range(1,7)),format_func=lambda w:'Week '+str(w),key='annual_audit_weeks')
-    replace=st.checkbox('Also replace manual values where this rule expects a formula',value=False,key='annual_audit_replace_values')
-    rule_name=st.text_input('Rule name',value='ADR calculation',key='annual_audit_rule_name')
-    if st.button('Save rule changes' if editing is not None else 'Add audit rule',key='annual_audit_add'):
-        try:
-            rule=_annual_audit_rule({'name':rule_name,'instruction':instruction,'target':target,'expression':expression,'column_mode':mode,
-                                     'section':section,'year':int(specific_year),'heading':heading,'months':months,'weeks':weeks,'replace_values':replace})
-            if editing is not None and editing<len(st.session_state.get('annual_audit_rules',[])):st.session_state['annual_audit_rules'][editing]=rule
-            else:
-                st.session_state.setdefault('annual_audit_rules',[]).append(rule)
-                if 'annual_audit_enabled_rules' in st.session_state:st.session_state['annual_audit_enabled_rules']=list(st.session_state['annual_audit_enabled_rules'])+[len(st.session_state['annual_audit_rules'])-1]
-            st.session_state.pop('annual_audit_editing',None)
-            st.session_state.pop('annual_audit_scan',None);st.success('Rule added. Scan the selected workbooks below.')
-        except ValueError as exc:st.error(str(exc))
-    upload=st.file_uploader('Load saved audit rules (JSON)',type=['json'],key='annual_audit_import')
-    if upload is not None and st.button('Import these rules',key='annual_audit_import_go'):
-        try:
-            loaded=json.loads(upload.getvalue().decode('utf-8'))
-            if not isinstance(loaded,list) or len(loaded)>100:raise ValueError('Expected a list of up to 100 rules.')
-            st.session_state['annual_audit_rules']=[_annual_audit_rule(rule) for rule in loaded]
-            st.session_state.pop('annual_audit_enabled_rules',None);st.session_state.pop('annual_audit_editing',None)
-            st.session_state.pop('annual_audit_scan',None);st.success('Rules imported.')
-        except Exception as exc:st.error(str(exc))
-    rules=st.session_state.get('annual_audit_rules',[])
-    st.caption(f'{len(rules)} reusable formula rule(s) available. Select which rules to run below. Reference comparisons flag differences only.')
-    st.dataframe([{'Rule':r.get('name',''),'Target':r['target'],'Table':r.get('section','monthly'),'Calculation':r['expression'],'Column':r.get('heading') or r.get('column_mode','tracked')} for r in rules],hide_index=True,use_container_width=True)
-    remove=st.multiselect('Rules to remove',list(range(len(rules))),format_func=lambda i:f'{i+1}. '+rules[i].get('name',rules[i]['target']),key='annual_audit_remove')
-    if st.button('Remove selected rules',disabled=not remove,key='annual_audit_remove_go'):
-        st.session_state['annual_audit_rules']=[r for i,r in enumerate(rules) if i not in remove];st.session_state.pop('annual_audit_enabled_rules',None);st.session_state.pop('annual_audit_editing',None);st.session_state.pop('annual_audit_scan',None);st.rerun()
-    enabled=st.multiselect('Formula rules to run',list(range(len(rules))),default=[i for i,r in enumerate(rules) if r.get('enabled',True)],format_func=lambda i:rules[i].get('name',rules[i]['target']),key='annual_audit_enabled_rules')
-    active_rules=[r for i,r in enumerate(rules) if i in enabled]
-    st.download_button('Download reusable rules',json.dumps([dict(r,enabled=i in enabled) for i,r in enumerate(rules)],indent=2),file_name='rob_audit_rules.json',mime='application/json',key='annual_audit_rules_download')
-    checklist_name=st.text_input('Checklist name',placeholder='2027 ROB master setup',key='annual_checklist_name')
+    labels=_annual_audit_check_labels()
+    checks=st.multiselect('Checks to run',list(labels),default=[],format_func=lambda key:labels[key],key='annual_audit_cleanup_checks')
+    details={
+        'rooms':('Masters only','Clear Revenue and Room Nights inputs for all months and week tabs (B–E in the standard layout).'),
+        'gnpu':('Masters only','Blank the GNPU room-night and revenue inputs; calculate ADR underneath as IFERROR(revenue / room nights,0).'),
+        'colors':('Masters only','Remove week-tab colors.'),
+        'monthly_percent':('Masters and monthly ROBs','Use current-year revenue/room nights divided by last-year month-end values (E/J in the standard layout).'),
+        'npu_table':('Masters and monthly ROBs','Fix the w/o NPU Groups title, comparison headings, adjusted-current-year differences, and revenue percentage formulas.'),
+        'group_heading':('Masters and monthly ROBs','Link later-week Group NPU main headings to Week 1’s group heading (G3 in the standard layout).'),
+        'years':('Masters and monthly ROBs','Set Week 1 to the selected reporting year/current and prior years; link later-week/footer year headings to Week 1.'),
+    }
+    st.markdown('**This scan covers only:**')
+    if checks:st.dataframe([{'Check':labels[key],'Applies to':details[key][0],'Expected result':details[key][1]} for key in checks],hide_index=True,use_container_width=True)
+    else:st.caption('No checks selected. Choose the issues to check or explicitly select all approved checks.')
+    st.caption('The annual group comparison formulas previously put on hold are excluded. Ambiguous or unsupported layouts are flagged for review rather than guessed.')
+    checklist_name=st.text_input('Checklist name',placeholder='2027 ROB setup checks',key='annual_checklist_name')
     if st.button('Save this checklist to Drive',key='annual_checklist_save'):
         try:
-            service=get_drive_service()
-            state=store if store else _annual_audit_profiles_load(service)
-            profile={'checks':checks,'rules':[dict(r,enabled=i in enabled) for i,r in enumerate(rules)],'hotel_ids':selected,'year':year,'scope':scope,'file_months':file_months}
+            service=get_drive_service();state=store if store else _annual_audit_profiles_load(service)
+            profile={'checks':checks,'hotel_ids':selected,'year':year,'scope':scope,'file_months':file_months}
             st.session_state['annual_checklist_store']=_annual_audit_profiles_save(service,state,checklist_name,profile,st.session_state.get('username',''))
-            st.success('Checklist saved to Drive for future sessions. No report was changed.')
+            st.success('Checklist saved. No report workbook was changed.')
         except Exception as exc:st.error(str(exc))
-    st.markdown('**This scan covers only:**')
-    st.write(', '.join(_annual_audit_check_labels()[key] for key in checks) or 'No built-in checks selected.')
-    st.write('Formula rules: '+(', '.join(r.get('name',r['target']) for r in active_rules) or 'None selected.'))
-    st.caption(f'{len(selected)} selected hotel(s) · {year} · {scope}. Checks not listed here are outside this scan. Reference comparison adds flags only.' )
-    auto_scan=st.checkbox('Automatically rescan when the selected hotels, workbooks or checks change',value=False,key='annual_audit_auto_scan',help='Reads the selected Drive workbooks. It never saves fixes automatically.')
-    fingerprint=hashlib.sha256(json.dumps({'hotels':selected,'year':year,'scope':scope,'rules':active_rules,'checks':checks,'file_months':file_months,
-        'reference':(hashlib.sha256(reference['raw']).hexdigest(),reference['sheet'],reference['columns']) if reference else None,
+    st.caption(f'{len(selected)} selected hotel(s) · {year} · {scope}. All month sections and recognized week tabs are checked for the selected issues.')
+    auto_scan=st.checkbox('Automatically rescan when the selected hotels, workbooks or checks change',value=False,key='annual_audit_auto_scan',help='Reads Drive workbooks and previews findings. It never saves fixes automatically.')
+    fingerprint=hashlib.sha256(json.dumps({'policy':policy,'hotels':selected,'year':year,'scope':scope,'checks':checks,'file_months':file_months,
         'overrides':{key:st.session_state.get('annual_2027_override_'+hashlib.sha256(key.encode()).hexdigest()[:16]) for key in selected}},sort_keys=True).encode()).hexdigest()
     if st.session_state.get('annual_audit_fingerprint')!=fingerprint:st.session_state.pop('annual_audit_scan',None)
-    can_scan=bool(selected and (checks or active_rules or reference))
-    scan_clicked=st.button('Run selected checks on Drive — preview only',disabled=not can_scan,key='annual_audit_scan_go',type='primary')
-    if can_scan and (scan_clicked or (auto_scan and st.session_state.get('annual_audit_fingerprint')!=fingerprint)):
+    can_scan=bool(selected and checks)
+    clicked=st.button('Check selected Drive workbooks — preview fixes',disabled=not can_scan,key='annual_audit_scan_go',type='primary')
+    if can_scan and (clicked or (auto_scan and st.session_state.get('annual_audit_fingerprint')!=fingerprint)):
         service=get_drive_service();plans={};report=[];progress=st.progress(0)
         for index,hotel_id in enumerate(selected):
             name=hotels[hotel_id]
@@ -14744,47 +14373,40 @@ def _render_annual_rob_audit():
                 override=st.session_state.get('annual_2027_override_'+hashlib.sha256(hotel_id.encode()).hexdigest()[:16]) or None
                 for file in _annual_audit_files(service,hotel_id,name,year,scope,file_months,override):
                     try:
-                        plan=_annual_audit_combined_plan(drive_download(service,file['id']),file['name'],active_rules,year,checks,reference);plan.update(hotel=name,file_id=file['id'])
-                        plans[file['id']]=plan
+                        plan=_annual_audit_combined_plan(drive_download(service,file['id']),file['name'],[],year,checks)
+                        plan.update(hotel=name,file_id=file['id']);plans[file['id']]=plan
                         report.extend(dict(row,Hotel=name,Workbook=file['name']) for row in plan['rows'])
-                        if not plan['rows']:report.append({'Hotel':name,'Workbook':file['name'],'Status':'No differences for selected checks','Reason':'Only the selected checks were evaluated; this is not a full workbook validation.'})
+                        if not plan['rows']:report.append({'Hotel':name,'Workbook':file['name'],'Status':'No differences for selected checks','Reason':'Only the selected defined checks were evaluated.'})
                     except Exception as exc:report.append({'Hotel':name,'Workbook':file['name'],'Status':'Needs review','Reason':str(exc)})
             except Exception as exc:report.append({'Hotel':name,'Workbook':'','Status':'Needs review','Reason':str(exc)})
             progress.progress((index+1)/len(selected),text=name)
-        st.session_state['annual_audit_scan']={'plans':plans,'report':report}
-        st.session_state['annual_audit_fingerprint']=fingerprint
+        st.session_state['annual_audit_scan']={'plans':plans,'report':report};st.session_state['annual_audit_fingerprint']=fingerprint
     scan=st.session_state.get('annual_audit_scan')
     if scan:
         report=scan['report'];st.dataframe(report,hide_index=True,use_container_width=True)
-        st.download_button('Download audit results',_annual_audit_csv(report),file_name='rob_setup_audit.csv',mime='text/csv',key='annual_audit_report_download')
-        plans=scan['plans'];eligible=[key for key,p in plans.items() if p['changes']]
-        choices=st.multiselect('Workbooks approved for the proposed fixes',eligible,default=eligible,
+        st.download_button('Download check results',_annual_audit_csv(report),file_name='rob_check_results.csv',mime='text/csv',key='annual_audit_report_download')
+        plans=scan['plans'];eligible=[key for key,plan in plans.items() if plan['changes']]
+        choices=st.multiselect('Workbooks approved for these fixes',eligible,default=eligible,
             format_func=lambda key:plans[key]['hotel']+' — '+plans[key]['name']+f' ({len(plans[key]["changes"])} fixes)',key='annual_audit_apply_choices_'+fingerprint[:12])
-        st.caption('Only Fix proposed items are applied. Reference-comparison flags never apply changes. Other formulas, formatting, budget inputs and workbook tabs are retained. Workbooks changed since the scan must be scanned again.')
-        if st.button('Apply reviewed fixes to Drive',disabled=not choices,key='annual_audit_apply'):
+        st.caption('Only the proposed fixes for the selected issues are saved to the workbooks selected above. Needs review items are skipped. A workbook changed since this preview must be checked again.')
+        if st.button('Apply reviewed fixes directly to Drive',disabled=not choices,key='annual_audit_apply'):
             results,undo=_annual_audit_apply_files(get_drive_service(),plans,choices)
-            st.session_state['annual_audit_undo']=undo;st.session_state['annual_audit_apply_results']=results
-            st.session_state.pop('annual_audit_scan',None);st.dataframe(results,hide_index=True,use_container_width=True)
-        if eligible and st.button('Prepare corrected copies for download',key='annual_audit_prepare_download'):
-            archive=io.BytesIO()
-            with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as z:
-                for index,key in enumerate(eligible):
-                    plan=plans[key];safe=re.sub(r'[^A-Za-z0-9_. -]','_',plan['name'])
-                    z.writestr(f'{index+1:03d}_{safe}',_annual_audit_patch(plan['raw'],plan['changes'],plan['storage']))
-            st.session_state['annual_audit_download']=(fingerprint,archive.getvalue())
-        cached=st.session_state.get('annual_audit_download')
-        if cached and cached[0]==fingerprint:
-            st.download_button('Download corrected copies instead',cached[1],file_name='audited_rob_copies.zip',mime='application/zip',key='annual_audit_copies_download')
+            if undo:st.session_state['annual_audit_undo']=undo
+            st.session_state['annual_audit_apply_results']=results;st.session_state.pop('annual_audit_scan',None)
+        if not eligible:st.info('No fixes are proposed for these selected checks. Review any Needs review entries above.')
+    if st.session_state.get('annual_audit_apply_results'):st.dataframe(st.session_state['annual_audit_apply_results'],hide_index=True,use_container_width=True)
     undo=st.session_state.get('annual_audit_undo',{})
-    if undo and st.button('Undo last audit changes',key='annual_audit_undo_go'):
+    if undo and st.button('Undo last check fixes in Drive',key='annual_audit_undo_go'):
         results=[];service=get_drive_service()
         for file_id,item in list(undo.items()):
             try:
-                if hashlib.sha256(drive_download(service,file_id)).hexdigest()!=item['after_sha256']:raise ValueError('Workbook changed after the audit; newer edits were retained.')
+                if hashlib.sha256(drive_download(service,file_id)).hexdigest()!=item['after_sha256']:raise ValueError('Workbook changed after the fixes; newer edits were retained.')
                 drive_upload(service,file_id,item['raw'],item['name']);undo.pop(file_id);status='Restored'
             except Exception as exc:status='Not restored: '+str(exc)
             results.append({'Workbook':item['name'],'Status':status})
-        st.dataframe(results,hide_index=True,use_container_width=True)
+        st.session_state['annual_audit_apply_results']=results;st.dataframe(results,hide_index=True,use_container_width=True)
+
+
 
 
 def _annual_name_key(name):
