@@ -26410,17 +26410,28 @@ def render_hilton_update(hotels):
     for i,(name,fid) in enumerate(hotels):
         with columns[i%3]:
             if st.checkbox(name,key=f'hil_sel_{fid}'):selected.append((name,fid))
-    st.caption('Upload a separate SRP Activity and Group Wash report for each hotel below. Each hotel keeps its own report filters/run date, Daily T−2 actual inputs and workbook selections. You can preview and save several hotels in one batch.')
+    st.caption('Upload one SRP Activity export covering all selected hotels. Each hotel still has its own Group Wash upload, Daily T−2 actual inputs and workbook selections. The shared SRP is matched to each hotel by InnCode.')
     if selected:
         render_portfolio_rob_month_setup(selected,'hil')
         if next_year_rob_enabled():render_hilton_next_year_rob_month_setup(selected)
+    shared_srp=st.file_uploader('SRP Activity — all selected Hilton hotels (one file)',type=['xlsx','xls'],key='hil_srp')
+    shared_context=None
+    if shared_srp is not None:
+        try:
+            srp_data=parse_srp_activity(io.BytesIO(shared_srp.getvalue()))
+            try:srp_filters=parse_srp_filters(io.BytesIO(shared_srp.getvalue()))
+            except Exception:srp_filters=None
+            shared_context={'srp':srp_data,'filters':srp_filters}
+        except Exception as exc:
+            shared_context={'error':str(exc)}
+            st.error('Could not read the shared SRP Activity export: '+str(exc))
     left,right=st.columns(2)
     with left:preview=st.button('Preview all ready Hilton hotels',disabled=not selected,type='primary',key='weekly_hil_preview_all')
     with right:apply=st.button('Save all current Hilton previews to Drive',disabled=not selected,key='weekly_hil_apply_all')
     for name,fid in selected:
         with st.container(border=True):
             st.subheader(name)
-            try:_render_hilton_weekly_property([(name,fid)],batch_preview=preview,batch_apply=apply)
+            try:_render_hilton_weekly_property([(name,fid)],shared_srp_file=shared_srp,shared_srp_context=shared_context,batch_preview=preview,batch_apply=apply)
             except Exception as exc:st.error(name+': '+str(exc))
 
 
@@ -26851,20 +26862,20 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
                 except Exception as e:
                     st.error(f'Undo error: {e}')
 
-def _render_hilton_weekly_property(hotels, batch_preview=False, batch_apply=False):
+def _render_hilton_weekly_property(hotels, shared_srp_file, shared_srp_context=None, batch_preview=False, batch_apply=False):
     """Run the established Hilton calculations for one hotel’s own reports."""
     if not hotels:
         st.info('No Hilton properties found in Drive.')
         return
     ui_key = 'weekly_hil_' + hashlib.sha256((hotels[0][0] + '|' + str(hotels[0][1] or '')).encode()).hexdigest()[:16] + '_'
-    st.caption('Upload SRP Activity and Group Wash for this hotel. Its SRP filters/run date determine its reporting dates.')
+    st.caption('This hotel uses the shared SRP upload above. Upload its Group Wash and enter its Daily report figures below.')
     with st.container(border=True):
         selected=list(hotels)
         hilton_workbooks = portfolio_workbook_options('Hilton')
         hilton_default_workbooks = [w for w in hilton_workbooks if w != NEXT_YEAR_ROB_TYPE]
         wb_sels = st.pills('Workbooks to update', hilton_workbooks, selection_mode='multi', default=hilton_default_workbooks, key=ui_key + 'hil_wb') or []
         hil_forecast_months_out = st.number_input('Future Forecast months to include', min_value=0, max_value=12, value=1, step=1, key=ui_key + 'hil_fcst_months_out', disabled='Forecast' not in wb_sels, help="0 updates only the current Forecast. Choose 1 for next month, 2 for the next two months, etc. Missing Forecast files are created automatically from the Forecast template and receive the matching month's ROB budget.")
-        srp_file = st.file_uploader('SRP Activity — this hotel', type=['xlsx', 'xls'], key=ui_key + 'hil_srp')
+        srp_file = shared_srp_file
         wash_files = {}
         if selected:
             st.markdown('**Group Wash report — one per property**')
@@ -26879,16 +26890,17 @@ def _render_hilton_weekly_property(hotels, batch_preview=False, batch_apply=Fals
     if not srp_file:
         st.info('Upload the SRP Activity export to continue.')
         return
-    try:
-        srp = parse_srp_activity(srp_file)
-    except Exception as e:
-        st.error(f'Could not read the SRP Activity export: {e}')
-        return
+    if shared_srp_context is not None:
+        if shared_srp_context.get('error'):
+            st.info('Correct the shared SRP upload above before previewing this hotel.');return
+        srp=shared_srp_context['srp'];srp_filters=shared_srp_context.get('filters')
+    else:
+        try:srp=parse_srp_activity(io.BytesIO(srp_file.getvalue()))
+        except Exception as exc:
+            st.error('Could not read the SRP Activity export: '+str(exc));return
+        try:srp_filters=parse_srp_filters(io.BytesIO(srp_file.getvalue()))
+        except Exception:srp_filters=None
     st.success('SRP Activity covers {}: {}'.format(f'{len(srp)} propert' + ('y' if len(srp) == 1 else 'ies'), ', '.join((f"{c} ({srp[c]['name']})" if srp[c].get('name') else c for c in sorted(srp)))))
-    try:
-        srp_filters = parse_srp_filters(srp_file)
-    except Exception:
-        srp_filters = None
     for msg in srp_filter_warnings(srp_filters):
         st.warning(msg)
     hilton_as_of = srp_filters.get('run_date') if srp_filters and srp_filters.get('run_date') else datetime.date.today()
