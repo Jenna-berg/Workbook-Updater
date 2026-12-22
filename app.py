@@ -26364,10 +26364,39 @@ def _weekly_upload_fingerprint(value):
     return hashlib.sha256(json.dumps(stable(value),sort_keys=True,allow_nan=False).encode()).hexdigest()
 
 
+def _weekly_drive_revision(service,file_id):
+    """Read live source identity; never use regenerated XLSX export bytes as a revision."""
+    metadata=service.files().get(fileId=file_id,fields='id,mimeType,version,md5Checksum,modifiedTime',supportsAllDrives=True).execute()
+    if metadata.get('id') not in (None,file_id):raise ValueError('Drive returned a different workbook identity; preview stopped.')
+    native=metadata.get('mimeType','').startswith('application/vnd.google-apps.')
+    if not native and metadata.get('md5Checksum'):
+        kind,value='binary_content_checksum',str(metadata['md5Checksum'])
+    elif metadata.get('version') is not None:
+        kind,value='drive_version',str(metadata['version'])
+    elif metadata.get('modifiedTime'):
+        kind,value='drive_modified_time',str(metadata['modifiedTime'])
+    else:raise ValueError('Drive did not provide a saved revision for this workbook. Its preview could not be verified.')
+    return {'file_id':str(file_id),'mime_type':metadata.get('mimeType',''),'kind':kind,'value':value}
+
+
+def _weekly_download_snapshot(service,file_id):
+    before=_weekly_drive_revision(service,file_id)
+    raw=drive_download(service,file_id)
+    after=_weekly_drive_revision(service,file_id)
+    if before!=after:raise ValueError('The saved Drive revision changed while preparing this preview. Rebuild this hotel’s preview.')
+    return raw,after
+
+
 def _weekly_assert_unchanged(service,plan):
-    original=plan.get('original_wb_bytes',plan['wb_bytes'])
-    if hashlib.sha256(drive_download(service,plan['file_id'])).digest()!=hashlib.sha256(original).digest():
-        raise ValueError('This Drive workbook changed after preview. Rebuild this hotel’s preview before saving.')
+    baseline=plan.get('source_revision')
+    if not baseline:
+        raise ValueError('This preview was created before the revised save check. Rebuild this hotel’s preview once before saving.')
+    if baseline.get('file_id')!=str(plan['file_id']):raise ValueError('Preview workbook identity does not match the selected Drive file. Rebuild the preview.')
+    live=_weekly_drive_revision(service,plan['file_id'])
+    if live!=baseline:
+        raise ValueError('Drive reports a different saved workbook revision after preview. Rebuild this hotel’s preview before saving.')
+
+
 
 
 def _weekly_apply_hilton_jobs(service,jobs,undo_key):
@@ -26624,7 +26653,7 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
                 st.error(f'{wb_type}: {err}')
                 continue
             file_id, file_name = result
-            wb_bytes = drive_download(svc, file_id)
+            wb_bytes, source_revision = _weekly_download_snapshot(svc, file_id)
             wb = openpyxl.load_workbook(io.BytesIO(wb_bytes), data_only=False)
             if wb_type in ('ROB', NEXT_YEAR_ROB_TYPE):
                 avail = [s for s in ROB_SHEETS if s in wb.sheetnames]
@@ -26695,7 +26724,7 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
                 if not operational:
                     st.warning(f'Forecast ({current_month:%b %Y}): no daily rooms, ADR, or revenue values matched the destination dates. The workbook was not queued, so an as-of-date-only update cannot be saved.')
                     continue
-            all_plans[wb_type] = {'file_id': file_id, 'file_name': file_name, 'wb_bytes': wb_bytes, 'sheet': sheet, 'changes': changes, 'warnings': warnings}
+            all_plans[wb_type] = {'file_id': file_id, 'file_name': file_name, 'wb_bytes': wb_bytes, 'source_revision': source_revision, 'sheet': sheet, 'changes': changes, 'warnings': warnings}
         if 'Forecast' in wb_sels and int(forecast_months_out or 0) > 0:
             base_month = datetime.date.today().replace(day=1)
             for offset in range(1, int(forecast_months_out or 0) + 1):
@@ -26721,9 +26750,10 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
                 if not fm_result:
                     continue
                 fm_file_id, fm_file_name = fm_result
-                fm_bytes = drive_download(svc, fm_file_id)
+                fm_bytes, fm_revision = _weekly_download_snapshot(svc, fm_file_id)
                 try:
                     all_plans[f'Forecast ({future_month_dt:%b %Y})'] = _snt_future_forecast_job(svc, hotel_id, hotel_sel, future_month_dt, df, fm_file_id, fm_file_name, fm_bytes)
+                    all_plans[f'Forecast ({future_month_dt:%b %Y})']['source_revision']=fm_revision
                 except ValueError as exc:
                     st.warning(f'{future_month_dt:%B %Y} Forecast: {exc}')
         return all_plans
@@ -26786,7 +26816,7 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
             del st.session_state[ui_key + 'undo_snapshot']
         return (saved, errors)
     ready = drive_csv and wb_sels and bool(hotel_id)
-    source_fingerprint = _weekly_upload_fingerprint({'as_of': datetime.date.today(), 'hotel': hotel_name, 'folder': hotel_id, 'workbooks': wb_sels, 'bob': drive_csv, 'rates': drive_rate_csv, 'lighthouse': drive_lighthouse_xlsx, 'npu': drive_npu_compare_csv, 'forecast_months': forecast_months_out})
+    source_fingerprint = _weekly_upload_fingerprint({'snapshot_policy':'drive_revision_v1','as_of': datetime.date.today(), 'hotel': hotel_name, 'folder': hotel_id, 'workbooks': wb_sels, 'bob': drive_csv, 'rates': drive_rate_csv, 'lighthouse': drive_lighthouse_xlsx, 'npu': drive_npu_compare_csv, 'forecast_months': forecast_months_out})
     if st.session_state.get(ui_key + 'drive_preview_fingerprint') != source_fingerprint:
         st.session_state.pop(ui_key + 'drive_plans', None)
     if not ready:
@@ -26956,7 +26986,7 @@ def _render_hilton_weekly_property(hotels, shared_srp_file, shared_srp_context=N
     if missing_daily:
         st.info(f"Enter the Daily T-2 totals before previewing the current-month ROB for: {', '.join(missing_daily)}")
         return
-    source_fingerprint = _weekly_upload_fingerprint({'as_of': hilton_as_of, 'hotel': selected, 'srp': srp_file, 'wash': wash_files, 'workbooks': wb_sels, 'forecast_months': hil_forecast_months_out, 'manual': hilton_manual_mtd})
+    source_fingerprint = _weekly_upload_fingerprint({'snapshot_policy':'drive_revision_v1','as_of': hilton_as_of, 'hotel': selected, 'srp': srp_file, 'wash': wash_files, 'workbooks': wb_sels, 'forecast_months': hil_forecast_months_out, 'manual': hilton_manual_mtd})
     if st.session_state.get(ui_key + 'hil_preview_fingerprint') != source_fingerprint:
         st.session_state.pop(ui_key + 'hil_jobs', None)
         st.session_state.pop(ui_key + 'hil_problems', None)
@@ -26997,7 +27027,7 @@ def _render_hilton_weekly_property(hotels, shared_srp_file, shared_srp_context=N
                     problems.append(f'{name} — {wb_type}: {err}')
                     continue
                 file_id, file_name = result
-                raw = drive_download(svc, file_id)
+                raw, source_revision = _weekly_download_snapshot(svc, file_id)
                 wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=False)
                 avail = [s for s in ROB_SHEETS if s in wb.sheetnames]
                 if not avail:
@@ -27022,7 +27052,7 @@ def _render_hilton_weekly_property(hotels, shared_srp_file, shared_srp_context=N
                 passed = [f'{n} ({w})' for n, w in rob_week_status(wb, avail, next_year=wb_type == NEXT_YEAR_ROB_TYPE) if w and n != sheet]
                 if passed:
                     note += '  ·  skipped ' + '; '.join(passed)
-                jobs.append({'key': f'{name} — {wb_type}', 'file_id': file_id, 'file_name': file_name, 'wb_bytes': raw, 'sheet': sheet, 'changes': changes, 'note': note})
+                jobs.append({'key': f'{name} — {wb_type}', 'file_id': file_id, 'file_name': file_name, 'wb_bytes': raw, 'source_revision': source_revision, 'sheet': sheet, 'changes': changes, 'note': note})
             if 'Forecast' in wb_sels:
                 for forecast_month in future_forecast_months:
                     job = _hilton_forecast_job(svc, fid, name, inn, prop, wash, problems, month_date=forecast_month, as_of=hilton_as_of)
@@ -28118,7 +28148,7 @@ def _hilton_forecast_job(svc, hotel_id, hotel_name, inn, prop, wash, problems,
         return None
 
     file_id, file_name = result
-    raw = drive_download(svc, file_id)
+    raw, source_revision = _weekly_download_snapshot(svc, file_id)
     keep_vba = str(file_name).lower().endswith(".xlsm")
     wb = openpyxl.load_workbook(
         io.BytesIO(raw),
@@ -28192,6 +28222,7 @@ def _hilton_forecast_job(svc, hotel_id, hotel_name, inn, prop, wash, problems,
         "file_id": file_id,
         "file_name": file_name,
         "wb_bytes": raw,
+        "source_revision": source_revision,
         "sheet": sheet,
         "changes": changes,
         "note": (
