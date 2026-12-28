@@ -2352,6 +2352,7 @@ STRATEGY_FIELD_PATTERNS = {
     "grp_rev_ty":      [("GRP TY", "REV"),               ("GRP!LY!N/PU", "REV TY")],
     "otb_lst_wk":      [("OTB", "LST WEK"),               ("OTB", "LST WK"),         ("OTB", "LAST WK"), ("OTB LST", None)],
     "casino_ballroom": [("CASINO", "BALLROOM!LY"),       ("CASINO BALLROOM", None)],
+    "grp_npu_rev_ty": [("GRP N/PU", "REV TY"), ("N/PU TY", "REV")],
     # ── LY columns (written from last year's SR) ───────────────────────────────
     "otb_ly_trans":    [("LY", "TRAN"),                  ("OTB LY", "TRANS"),       ("TRANS!TY", "SOLD!TY"), ("LY", "TRANS!TY")],
     "grp_pu_ly":       [("LY", "GRP"),                   ("GRP PU", "LY"),          ("GROUP!TY", "LY"),        ("GRP PU LY", None)],
@@ -2369,7 +2370,7 @@ LY_FROM_TY = {
     "grp_npu_ly":      "grp_npu_ty",
     "trans_rev_ly":    "trans_rev_ty",
     "grp_rev_ly":      "grp_rev_ty",
-    "grp_npu_rev_ly":  "grp_npu_ty",  # source is GRP N/PU TY
+    "grp_npu_rev_ly":  "grp_npu_rev_ty",  # monetary revenue, never the NPU room count
     "casino_ballroom_ly": "casino_ballroom",
 }
 
@@ -2643,6 +2644,11 @@ def detect_comp_set_columns(ws, col_map):
             ty_col = c
             break
 
+    title=_strategy_norm(_strategy_resolve_header_value(ws,1,1))
+    if 'HARBOR' in title and 'PROVINCETOWN' in title:
+        own=[c for c in range(left_bound,right_bound+1) if _strategy_norm(_strategy_header_text(ws,c)) in ('HARBORHOTEL','HARBORHOTELRATE')]
+        if len(own)==1:ty_col=own[0]
+
     if ty_col == ly_col:
         return None, None  # same column — chart not found
 
@@ -2712,98 +2718,313 @@ def get_ly_sr_data(service, hotel_id, hotel_name, current_month, sheet_name):
     return out
 
 
+def _strategy_grid_bounds(ws):
+    """Daily rows stop before a labelled or damaged SUM totals row, never at styled max_row."""
+    cap=min(max(ws.max_row,5),1500)
+    for r in range(5,cap+1):
+        if any(str(ws.cell(r,c).value or '').strip().upper() in ('TOTAL','TOTALS','GRAND TOTAL') for c in range(1,4)):
+            return 5,r-1,r
+        sums=0
+        for c in range(4,min(ws.max_column,65)+1):
+            value=str(ws.cell(r,c).value or '')
+            m=re.fullmatch(r'=\s*SUM\(\$?([A-Z]+)\$?([1-5]):\$?\1\$?(\d+)\)',value,re.I)
+            if m and int(m.group(3))<r:sums+=1
+        if sums>=3:return 5,r-1,r
+    # A missing date/format cell does not remove an otherwise populated daily row.
+    last=4
+    for r in range(5,cap+1):
+        v=ws.cell(r,3).value
+        if _rob_valid_date(v) is not None or is_formula(v):last=r;continue
+        numeric=sum(isinstance(ws.cell(r,c).value,(int,float)) or is_formula(ws.cell(r,c).value) for c in range(4,min(ws.max_column,65)+1))
+        if numeric>=3:last=r
+    return 5,last,last+1
+
+
+def _strategy_first_date(wb,ws,col):
+    for r in range(5,min(ws.max_row,12)+1):
+        value=ws.cell(r,col).value
+        date=_resolve_formula_date(wb,ws.title,value) if is_formula(value) else (_rob_valid_date(value) or (parse_any_date(value) if isinstance(value,str) else None))
+        if date:return date,r
+    return None,None
+
+
+def _strategy_report_as_of(wb,ws,fallback=None):
+    row,col=find_otb_date_cell(ws);value=ws.cell(row,col).value
+    date=_resolve_formula_date(wb,ws.title,value) if is_formula(value) else (_rob_valid_date(value) or (parse_any_date(value) if isinstance(value,str) else None))
+    return date or fallback or datetime.date.today()
+
+
+def _strategy_is_seasonal(wb,history=None,hotel_name=''):
+    marker=next((p for p in getattr(wb,'custom_doc_props',[]) if p.name=='LinchrisStrategySeasonal'),None)
+    if marker is not None:return bool(marker.value)
+    title=str(hotel_name or '')+' '+str(_strategy_resolve_header_value(wb[wb.sheetnames[0]],1,1) or '')
+    if 'HARBOR' in title.upper() and ('PROVINCETOWN' in title.upper() or 'PTOWN' in title.upper()):return True
+    for book in (wb,history):
+        if book is None:continue
+        evidence=0
+        for sn in STRATEGY_SHEETS:
+            if sn not in book.sheetnames:continue
+            ws=book[sn];_,end,_=_strategy_grid_bounds(ws)
+            if not 180<=end-4<=250:continue
+            first,_=_strategy_first_date(book,ws,_strategy_ty_date_column(ws,book))
+            if first and first.month==4 and first.day==1:evidence+=1
+        if evidence>=2:return True
+    return False
+
+
+def _strategy_source_anchor(wb,ws,seasonal=False):
+    col=_strategy_ty_date_column(ws,wb);date,row=_strategy_first_date(wb,ws,col)
+    if not date:return None,None
+    if seasonal:
+        asof=_strategy_report_as_of(wb,ws)
+        apr_year=asof.year+1 if asof.month==12 else asof.year
+        ly_date,_=_strategy_first_date(wb,ws,1)
+        if date.month==4 or (asof.month in (12,1,2,3) and ly_date and ly_date.month==4):
+            date=datetime.date(apr_year,4,1)+datetime.timedelta(days=row-5)
+    return date,row
+
+
+def _strategy_season_window(as_of,df=None,closed=False):
+    if isinstance(as_of,datetime.datetime):as_of=as_of.date()
+    daily=[]
+    if df is not None:
+        for _,row in df.iterrows():
+            kind,date=classify_row(str(row.iloc[0]).strip())
+            if kind=='daily':daily.append(date)
+    if as_of.month==12:year=as_of.year+1;month=4
+    elif as_of.month<=3:year=as_of.year;month=4
+    elif closed or (as_of.month==11 and daily and min(daily)>=datetime.date(as_of.year+1,4,1)):
+        year=as_of.year+1;month=4
+    else:year=as_of.year;month=as_of.month
+    return datetime.date(year,month,1),datetime.date(year,11,30)
+
+
+def _strategy_totals_columns(ws):
+    cols=detect_strategy_columns(ws);out=set()
+    left=cols.get('otb_trans');right=cols.get('ooo_rms')
+    if left and right:
+        for c in range(left,right+1):
+            text=' '.join(str(ws.cell(r,c).value or '') for r in (3,4)).strip()
+            if text:out.add(c)
+    revenue=False
+    for c in range((cols.get('trans_rev_ty') or ws.max_column)+0,ws.max_column+1):
+        text=' '.join(str(ws.cell(r,c).value or '') for r in (3,4)).strip().upper()
+        if 'ADR' in text or 'RATE' in text:revenue=False
+        elif 'REV' in text:revenue=True
+        if revenue and text:out.add(c)
+    return sorted(out)
+
+
+def _strategy_repair_totals(ws):
+    first,end,total=_strategy_grid_bounds(ws)
+    if end<first:return []
+    # Replace the overwritten date label without including the total in the daily calendar.
+    label_col=next((c for c in (1,2,3) if str(ws.cell(total,c).value or '').strip().upper() in ('TOTAL','TOTALS','GRAND TOTAL')),1)
+    ws.cell(total,label_col).value='TOTAL'
+    for c in (1,2,3):
+        if c!=label_col and not isinstance(ws.cell(total,c),openpyxl.cell.cell.MergedCell):ws.cell(total,c).value=None
+    changes=[]
+    for c in _strategy_totals_columns(ws):
+        value=f'=SUM({get_column_letter(c)}{first}:{get_column_letter(c)}{end})'
+        ws.cell(total,c).value=value
+        changes.append({'date':None,'row':total,'col':c,'label':'Strategy total — rooms / revenue','new_value':value,'skip_reason':None})
+    headings={re.sub(r'\s+',' ',' '.join(str(ws.cell(r,c).value or '') for r in (3,4))).strip().upper():c for c in range(4,ws.max_column+1)}
+    cols=detect_strategy_columns(ws)
+    for text,c in list(headings.items()):
+        if 'ADR' not in text:continue
+        revenue_col=headings.get(text.replace('ADR','REV'))
+        rooms_col=(cols.get('grp_pu_ty') if 'GRP TY' in text else cols.get('grp_pu_ly') if 'GRP LY' in text else
+                   headings.get('TTL SOLD TY') if 'TOTAL TY' in text else headings.get('TTL SOLD LY') if 'TOTAL LY' in text else
+                   cols.get('otb_trans') if 'TY TRANS' in text else cols.get('otb_ly_trans') if 'LY TRANS' in text else None)
+        if revenue_col and rooms_col:
+            value=f'=IFERROR({get_column_letter(revenue_col)}{total}/{get_column_letter(rooms_col)}{total},0)'
+            ws.cell(total,c).value=value;changes.append({'date':None,'row':total,'col':c,'label':'Strategy total ADR','new_value':value,'skip_reason':None})
+        if c+1<=ws.max_column and str(ws.cell(4,c+1).value or '').strip().upper()=='VAR' and 'ADR' in ' '.join(str(ws.cell(r,c-1).value or '') for r in (3,4)).upper():
+            value=f'={get_column_letter(c-1)}{total}-{get_column_letter(c)}{total}'
+            ws.cell(total,c+1).value=value;changes.append({'date':None,'row':total,'col':c+1,'label':'Strategy total ADR variance','new_value':value,'skip_reason':None})
+    return changes
+
+
+def _strategy_remove_empty_broken_compset_column(wb,ws):
+    """Remove Harbor's empty #REF competitor slot; translate only references to this sheet."""
+    if 'HARBOR' not in str(_strategy_resolve_header_value(ws,1,1)).upper():return
+    first,end,_=_strategy_grid_bounds(ws);columns=detect_strategy_columns(ws)
+    left=_find_restrictions_col(ws);right=columns.get('trans_rev_ty')
+    if not left or not right:return
+    candidates=[c for c in range(left+1,right) if any('#REF!' in str(ws.cell(r,c).value or '') for r in (3,4)) and all(ws.cell(r,c).value in (None,'') for r in range(first,end+1))]
+    from openpyxl.formula import Tokenizer
+    for deleted in reversed(candidates):
+        def adjust(formula,owner):
+            if not is_formula(formula):return formula
+            tokens=Tokenizer(formula).items;parts=[]
+            for token in tokens:
+                value=token.value
+                if token.type=='OPERAND' and token.subtype=='RANGE':
+                    sheet,ref=(value.rsplit('!',1) if '!' in value else (owner,value))
+                    name=sheet.strip("'").replace("''", "'")
+                    if name==ws.title and '[' not in sheet:
+                        def remap(m):
+                            col=column_index_from_string(m.group(2))
+                            return ('#REF!' if col==deleted else m.group(1)+get_column_letter(col-1 if col>deleted else col)+m.group(3))
+                        ref=re.sub(r'(\$?)([A-Z]+)(\$?\d+)',remap,ref)
+                        value=(sheet+'!' if '!' in value else '')+ref
+                parts.append(value)
+            return '='+''.join(parts)
+        width=ws.max_column;dimensions={c:copy(ws.column_dimensions[get_column_letter(c)]) for c in range(deleted+1,width+1)}
+        cf_entries=[(copy(cf),list(ws.conditional_formatting[str(cf.sqref)])) for cf in ws.conditional_formatting]
+        ws.delete_cols(deleted)
+        for c,dim in dimensions.items():
+            target=ws.column_dimensions[get_column_letter(c-1)]
+            target.width=dim.width;target.hidden=dim.hidden;target.outlineLevel=dim.outlineLevel
+        for sheet in wb.worksheets:
+            for row in sheet:
+                for cell in row:
+                    if is_formula(cell.value):cell.value=adjust(cell.value,sheet.title)
+        for cf in list(ws.conditional_formatting):del ws.conditional_formatting[str(cf.sqref)]
+        for cf,rules in cf_entries:
+            regions=[]
+            for region in cf.sqref.ranges:
+                if region.min_col==region.max_col==deleted:continue
+                if region.min_col>deleted:region.min_col-=1
+                if region.max_col>=deleted:region.max_col-=1
+                regions.append(str(region))
+            if not regions:continue
+            for rule in rules:
+                if rule.formula:rule.formula=[adjust('='+f.lstrip('='),ws.title)[1:] for f in rule.formula]
+                ws.conditional_formatting.add(' '.join(regions),rule)
+
+
+def _strategy_prepare_calendar(wb,sheet_name,as_of=None,df=None,history=None,mode='auto',closed=False):
+    """Rebase the selected week, keeping source data by date and never inventing history."""
+    as_of=as_of or datetime.date.today();ws=wb[sheet_name]
+    seasonal=closed or (mode!='year_round' and (mode=='seasonal' or (mode=='auto' and _strategy_is_seasonal(wb,history))))
+    if mode in ('seasonal','year_round') or seasonal:
+        from openpyxl.packaging.custom import BoolProperty
+        if 'LinchrisStrategySeasonal' in wb.custom_doc_props.names:del wb.custom_doc_props['LinchrisStrategySeasonal']
+        wb.custom_doc_props.append(BoolProperty(name='LinchrisStrategySeasonal',value=seasonal))
+    if not seasonal:
+        info={'seasonal':False,'start':as_of.replace(day=1),'end':as_of.replace(day=1)+datetime.timedelta(days=364),'changed':False}
+        context=getattr(wb,'_strategy_calendar_context',{});context[sheet_name]=info;wb._strategy_calendar_context=context
+        return info
+    _strategy_remove_empty_broken_compset_column(wb,ws)
+    start,end=_strategy_season_window(as_of,df,closed);first,last,total=_strategy_grid_bounds(ws)
+    if last<first:raise ValueError('Seasonal Strategy has no daily template row to extend.')
+    context=getattr(wb,'_strategy_calendar_context',{})
+    if context.get(sheet_name,{}).get('start')==start:return context[sheet_name]
+    count=(end-start).days+1;old_anchor,anchor_row=_strategy_source_anchor(wb,ws,True)
+    if old_anchor is None:raise ValueError('Cannot identify the seasonal Strategy starting date.')
+    old_map=_build_strategy_real_date_row_map(wb,sheet_name,anchor_override=(old_anchor,anchor_row))
+    prev_maps={}
+    for sn in STRATEGY_SHEETS:
+        if sn not in wb.sheetnames or sn==sheet_name:continue
+        source=wb[sn];anchor,row=_strategy_source_anchor(wb,source,True)
+        if anchor:prev_maps[sn]=_build_strategy_real_date_row_map(wb,sn,anchor_override=(anchor,row))
+    width=ws.max_column
+    snapshot={r:[copy(ws.cell(r,c)) for c in range(1,width+1)] for r in set(range(first,last+1))|set(old_map.values())}
+    total_cells=[copy(ws.cell(total,c)) for c in range(1,width+1)]
+    total_height=ws.row_dimensions[total].height
+    # Find templates with normal daily styles, never copy the totals row.
+    templates={}
+    for date,r in old_map.items():
+        if r<=last:templates.setdefault(date.weekday(),r)
+    footer_merges=[copy(region) for region in ws.merged_cells.ranges if region.min_row==region.max_row==total]
+    for region in footer_merges:ws.unmerge_cells(str(region))
+    delta=count-(last-first+1)
+    if delta>0:ws.insert_rows(total,delta)
+    elif delta<0:ws.delete_rows(first+count,-delta)
+    new_total=first+count;missing_previous=set()
+    for i in range(count):
+        row=first+i;date=start+datetime.timedelta(days=i);source_row=old_map.get(date)
+        template_row=source_row if source_row and source_row<=last else templates.get(date.weekday(),first)
+        template=snapshot.get(template_row,snapshot[first]);original=snapshot.get(source_row) if source_row else None
+        ws.row_dimensions[row].height=ws.row_dimensions[template_row].height
+        for col in range(1,width+1):
+            if isinstance(ws.cell(row,col),openpyxl.cell.cell.MergedCell):continue
+            sample=template[col-1];target=ws.cell(row,col);target._style=copy(sample._style)
+            value=(original[col-1].value if original and (source_row<=last or not is_formula(original[col-1].value)) else sample.value if is_formula(sample.value) else None)
+            if is_formula(value):
+                origin=original[col-1].coordinate if original and source_row<=last else sample.coordinate
+                value=Translator(value,origin=origin).translate_formula(target.coordinate)
+                unresolved=[False]
+                def previous_ref(match):
+                    sn=match.group(1) or match.group(2);c=match.group(3)
+                    if sn not in prev_maps:return match.group(0)
+                    match_row=prev_maps[sn].get(date)
+                    if match_row is None:missing_previous.add(date);unresolved[0]=True;return '0'
+                    return "'"+sn.replace("'","''")+"'!"+c+str(match_row)
+                # Only daily previous-week input links are re-aligned; headers/capacity stay fixed.
+                value=re.sub(r"(?:'([^']+)'|([A-Za-z0-9_]+))!(\$?[A-Z]+)(\d+)",lambda m:previous_ref(m) if int(m.group(4))>=5 and '$' not in m.group(4) else m.group(0),value)
+                if unresolved[0]:value=None
+            target.value=value
+        ws.cell(row,1).value=strategy_comparable_dow_date(date)
+        ws.cell(row,2).value=DOW_ABBREVS[date.weekday()]
+        ws.cell(row,3).value=date
+        ws.cell(row,1).number_format=template[0].number_format
+        ws.cell(row,3).number_format=template[2].number_format
+    for c,sample in enumerate(total_cells,1):
+        target=ws.cell(new_total,c)
+        if isinstance(target,openpyxl.cell.cell.MergedCell):continue
+        target._style=copy(sample._style);target.value=(Translator(sample.value,origin=sample.coordinate).translate_formula(target.coordinate) if is_formula(sample.value) else sample.value)
+    for cf in list(ws.conditional_formatting):
+        adjusted=[];changed=False
+        for region in cf.sqref.ranges:
+            region=copy(region)
+            if region.min_row==first and region.max_row>=last:
+                region.max_row=new_total if region.max_row==total else new_total-1;changed=True
+            adjusted.append(str(region))
+        if changed:
+            rules=list(ws.conditional_formatting[str(cf.sqref)]);del ws.conditional_formatting[str(cf.sqref)]
+            for rule in rules:ws.conditional_formatting.add(' '.join(adjusted),rule)
+    if ws.auto_filter.ref:
+        bounds=openpyxl.utils.range_boundaries(ws.auto_filter.ref)
+        if bounds[3] in (last,total):ws.auto_filter.ref=f'{get_column_letter(bounds[0])}{bounds[1]}:{get_column_letter(bounds[2])}{new_total-1}'
+    if ws.print_area:
+        areas=[]
+        from openpyxl.worksheet.print_settings import PrintArea
+        for area in PrintArea.from_string(str(ws.print_area)).ranges:
+            area=copy(area)
+            if area.max_row in (last,total):area.max_row=new_total
+            areas.append(str(area))
+        ws.print_area=areas
+    ws.row_dimensions[new_total].height=total_height
+    ws.cell(new_total,1).value='TOTAL'
+    ws.cell(new_total,2).value=None;ws.cell(new_total,3).value=None
+    ws.cell(4,1).value=start.year-1;ws.cell(4,3).value=start.year
+    _,ly_rate=detect_comp_set_columns(ws,detect_strategy_columns(ws))
+    if ly_rate and isinstance(ws.cell(4,ly_rate).value,(int,float)) and 2000<=ws.cell(4,ly_rate).value<=2100:ws.cell(4,ly_rate).value=start.year-1
+    # A damaged Group TY revenue header otherwise prevents the authoritative raw value from updating.
+    for c in range(4,width):
+        top=str(ws.cell(3,c).value or '').strip().upper();bottom=str(ws.cell(4,c).value or '').strip().upper()
+        right=' '.join(str(ws.cell(r,c+1).value or '') for r in (3,4)).upper()
+        if top=='GRP TY' and bottom in ('','0','0.0') and 'GRP LY' in right and 'REV' in right:ws.cell(4,c).value='REV'
+    data_cols=detect_strategy_columns(ws)
+    input_cols={c for key,c in data_cols.items() if c and key not in ('casino_ballroom','casino_ballroom_ly')}
+    restrict=_find_restrictions_col(ws);rev=data_cols.get('trans_rev_ty')
+    rate_cols=set(range(restrict+1,rev)) if restrict and rev else set()
+    for r in range(new_total+1,min(ws.max_row,new_total+400)+1):
+        if any(ws.cell(r,c).value is not None for c in (1,2,3)):continue
+        if not any(isinstance(ws.cell(r,c).value,(int,float)) for c in input_cols):continue
+        for c in input_cols|rate_cols:
+            if not is_formula(ws.cell(r,c).value):ws.cell(r,c).value=None
+    info={'seasonal':True,'start':start,'end':end,'changed':True,'missing_previous_days':len(missing_previous)}
+    context[sheet_name]=info;wb._strategy_calendar_context=context
+    for region in footer_merges:
+        region.shift(row_shift=new_total-total);ws.merge_cells(str(region))
+    _strategy_repair_totals(ws)
+    return info
+
+
 def build_date_row_map(wb, prefer_sheet=None, fallback_to_wkone=True):
-    """Build {date: row_number} using auto-detected date column, trying
-    prefer_sheet (the tab actually being updated) first and falling back to
-    WKONE. When subsequent rows contain formulas (=C5+1 style), extrapolates
-    from the first real date so the full year is mapped correctly.
-
-    Confirmed real case: Provincetown Harbor Hotel's WKONE date column was
-    stuck a year behind (2024/2025) while WKFOUR — the sheet actually being
-    updated — had its own correct, independently populated 2025/2026
-    column. Always reading WKONE broke every week's update, even weeks
-    whose own calendar was perfectly fine, because their own date column
-    was never even looked at.
-
-    Set fallback_to_wkone=False when the caller is about to WRITE
-    current-cycle data and prefer_sheet's own column must be the sole
-    source of truth — no cross-sheet fallback allowed, since writing based
-    on a different sheet's calendar than the one being edited risks
-    silently landing data on the wrong row if the two ever drift apart.
-    """
-    candidates = [prefer_sheet] if prefer_sheet and prefer_sheet in wb.sheetnames else []
-    if fallback_to_wkone and "WKONE" in wb.sheetnames:
-        candidates.append("WKONE")
-
-    for sheet_name in candidates:
-        ws = wb[sheet_name]
-        date_col = detect_date_column(ws, wb=wb)
-        mapping = {}
-        anchor_date = None
-        anchor_row  = None
-        # Scan at least 400 rows regardless of this sheet's own max_row —
-        # confirmed real case: a week tab whose date column is entirely
-        # cross-sheet formulas referencing WKONE can have its own "used
-        # range" end far short of WKONE's actual full-year extent (e.g. if
-        # the formulas were only ever dragged down ~33 rows), truncating
-        # every month after that even though WKONE and the CSV both cover
-        # the full year. Reading past a sheet's real content just returns
-        # blank cells (openpyxl doesn't error), so this is always safe.
-        scan_end = max(ws.max_row, 400)
-        for row_num in range(5, scan_end + 1):
-            val = ws.cell(row_num, date_col).value
-            if isinstance(val, datetime.datetime):
-                d = val.date()
-            elif isinstance(val, datetime.date):
-                d = val
-            elif isinstance(val, str) and val.startswith("="):
-                # Resolves both local +N increments and cross-sheet
-                # references (e.g. '=WKONE!C5') — non-WKONE week tabs
-                # mirror WKONE's calendar this way by design, so this must
-                # actually follow the reference, not just assume +1 day.
-                d = _resolve_formula_date(wb, sheet_name, val)
-                if d is None and anchor_row is not None:
-                    # Unreadable cell, but the row-to-date relationship is a
-                    # fixed, already-proven pattern (row N is always N minus
-                    # anchor_row days after the anchor) — confirmed real
-                    # case: Crowne Pointe's date formula chain was only ever
-                    # filled down partway, leaving later rows genuinely
-                    # blank even though the CSV and WKONE both have a full
-                    # year of real data. Extrapolate instead of stopping.
-                    d = anchor_date + datetime.timedelta(days=row_num - anchor_row)
-                elif d is None:
-                    continue
-            elif anchor_row is not None:
-                # Truly blank cell past the established anchor — same
-                # extrapolation as above.
-                d = anchor_date + datetime.timedelta(days=row_num - anchor_row)
-            else:
-                continue
-            if anchor_date is None:
-                anchor_date = d
-                anchor_row  = row_num
-            mapping[d] = row_num
-        if mapping:
-            # Auto-correct a stale year instead of requiring the sheet's
-            # own cells to be manually fixed every cycle — confirmed real
-            # case: Harbor Hotel's WKONE date column was genuinely stuck at
-            # 2025 (never advanced when the year rolled to 2026). If the
-            # detected column's anchor year doesn't match the current year,
-            # shift every mapped date forward by that many years. A
-            # correctly-dated column's anchor is already close to today
-            # (that's what detect_date_column's proximity scoring picks
-            # for), so this is a no-op in the normal case.
-            year_shift = datetime.date.today().year - anchor_date.year
-            if year_shift != 0:
-                shifted = {}
-                for d, r in mapping.items():
-                    try:
-                        shifted[d.replace(year=d.year + year_shift)] = r
-                    except ValueError:
-                        # Feb 29 with no Feb 29 in the shifted year
-                        shifted[d.replace(month=2, day=28, year=d.year + year_shift)] = r
-                mapping = shifted
-            return mapping
+    candidates=[prefer_sheet] if prefer_sheet in wb.sheetnames else []
+    if fallback_to_wkone and 'WKONE' in wb.sheetnames and 'WKONE' not in candidates:candidates.append('WKONE')
+    for sn in candidates:
+        ws=wb[sn];context=getattr(wb,'_strategy_calendar_context',{}).get(sn)
+        seasonal=context['seasonal'] if context is not None else _strategy_is_seasonal(wb)
+        anchor,row=_strategy_source_anchor(wb,ws,seasonal)
+        if anchor:
+            if context and context['seasonal']:anchor=context['start']+datetime.timedelta(days=row-5)
+            mapping=(_build_strategy_real_date_row_map(wb,sn,anchor_override=(anchor,row)) if seasonal else _build_strategy_real_date_row_map(wb,sn,expected_year=(context['start'].year if context else _strategy_report_as_of(wb,ws).year)))
+            if mapping:return mapping
     return {}
 
 
@@ -2835,7 +3056,7 @@ def _extract_otb_trans_by_date(wb, sheet_name, from_date):
     otb_col = col_map.get("otb_trans")
     if not otb_col:
         return {}
-    date_row_map = build_date_row_map(wb, prefer_sheet=sheet_name)
+    date_row_map = build_date_row_map(wb, prefer_sheet=sheet_name,fallback_to_wkone=False)
     out = {}
     for d, r in date_row_map.items():
         if d < from_date:
@@ -2875,65 +3096,27 @@ def _strategy_ty_date_column(ws, wb):
     return detect_date_column(ws, wb=wb)
 
 
-def _build_strategy_real_date_row_map(wb, sheet_name, expected_year=None):
-    """Return the Strategy sheet's real TY calendar for this exact week tab.
-
-    Strategy TY->LY copying must not use the generic build_date_row_map()
-    year-repair behavior.  Best Western Springfield exposed why: a WKTWO tab
-    can otherwise resolve through a different/stale calendar path even when
-    WKONE is correct.  This helper reads only the requested Strategy tab,
-    follows its date formulas, and preserves the actual day/month sequence.
-
-    ``expected_year`` is allowed only for the CURRENT Strategy workbook.  If a
-    whole current tab is one year stale, the year is shifted while preserving
-    month/day and row alignment.  Historical source workbooks pass no expected
-    year so their original dates remain untouched.
-    """
-    if sheet_name not in wb.sheetnames:
-        return {}
-
-    ws = wb[sheet_name]
-    date_col = _strategy_ty_date_column(ws, wb)
-    mapping = {}
-    anchor_date = None
-    anchor_row = None
-    scan_end = max(ws.max_row, 400)
-
-    for row_num in range(5, scan_end + 1):
-        val = ws.cell(row_num, date_col).value
-        if isinstance(val, datetime.datetime):
-            d = val.date()
-        elif isinstance(val, datetime.date):
-            d = val
-        elif isinstance(val, str) and val.startswith("="):
-            d = _resolve_formula_date(wb, sheet_name, val)
-            if d is None and anchor_row is not None:
-                d = anchor_date + datetime.timedelta(days=row_num - anchor_row)
-            elif d is None:
-                continue
-        elif anchor_row is not None:
-            d = anchor_date + datetime.timedelta(days=row_num - anchor_row)
-        else:
-            continue
-
-        if anchor_date is None:
-            anchor_date = d
-            anchor_row = row_num
-        mapping[d] = row_num
-
-    if mapping and expected_year is not None and anchor_date is not None:
-        year_shift = int(expected_year) - anchor_date.year
-        if year_shift:
-            shifted = {}
-            for d, r in mapping.items():
-                try:
-                    nd = d.replace(year=d.year + year_shift)
-                except ValueError:
-                    nd = d.replace(year=d.year + year_shift, month=2, day=28)
-                shifted[nd] = r
-            mapping = shifted
-
-    return mapping
+def _build_strategy_real_date_row_map(wb, sheet_name, expected_year=None, anchor_override=None):
+    if sheet_name not in wb.sheetnames:return {}
+    ws=wb[sheet_name];first,end,total=_strategy_grid_bounds(ws)
+    # Older weekly updates wrote real TY inputs below the last formatted row.
+    # Continue their daily sequence when the footer label itself was overwritten,
+    # but never ingest a genuine labelled TOTAL row as history.
+    labelled=any(str(ws.cell(total,c).value or '').strip().upper() in ('TOTAL','TOTALS','GRAND TOTAL') for c in (1,2,3))
+    if not labelled:
+        columns=detect_strategy_columns(ws)
+        inputs=[columns.get(key) for key in ('otb_trans','grp_pu_ty','grp_npu_ty','ooo_rms','trans_rev_ty','grp_rev_ty') if columns.get(key)]
+        for r in range(total,min(ws.max_row,first+731)+1):
+            if any(str(ws.cell(r,c).value or '').strip().upper() in ('TOTAL','TOTALS','GRAND TOTAL') for c in (1,2,3)):break
+            if sum(isinstance(ws.cell(r,c).value,(int,float)) for c in inputs)>=2:end=r
+    if end<first:return {}
+    if anchor_override:anchor,row=anchor_override
+    else:anchor,row=_strategy_first_date(wb,ws,_strategy_ty_date_column(ws,wb))
+    if anchor is None:return {}
+    if expected_year is not None and not anchor_override:
+        try:anchor=anchor.replace(year=int(expected_year))
+        except ValueError:anchor=anchor.replace(year=int(expected_year),month=2,day=28)
+    return {anchor+datetime.timedelta(days=r-row):r for r in range(first,end+1)}
 
 
 def strategy_comparable_dow_date(ty_date):
@@ -2949,23 +3132,161 @@ def strategy_comparable_dow_date(ty_date):
     return ty_date - datetime.timedelta(days=364)
 
 
-def _extract_ly_data_from_wb(ly_wb, sheet_name, ty_wb=None, target_year=None):
+def _strategy_snapshot_date(wb,sheet_name,ly=False):
+    if wb is None or sheet_name not in wb.sheetnames:return None
+    ws=wb[sheet_name];row,col=find_otb_date_cell(ws)
+    if ly:col=detect_strategy_columns(ws).get('otb_ly_trans')
+    if not col:return None
+    value=ws.cell(row,col).value
+    return _resolve_formula_date(wb,sheet_name,value) if is_formula(value) else (_rob_valid_date(value) or (parse_any_date(value) if isinstance(value,str) else None))
+
+
+def _strategy_history_record(wb,sheet_name):
+    name='LinchrisStrategyHistory_'+sheet_name
+    prop=next((p for p in getattr(wb,'custom_doc_props',[]) if p.name==name),None)
+    try:return json.loads(prop.value) if prop else {}
+    except (ValueError,TypeError):return {}
+
+
+def _strategy_consumed_snapshot(wb,sheet_name):
+    saved=_strategy_history_record(wb,sheet_name)
+    if saved:
+        try:return datetime.date.fromisoformat(saved['source_date'])
+        except (ValueError,KeyError,TypeError):pass
+    actual=_strategy_snapshot_date(wb,sheet_name)
+    consumed=_strategy_snapshot_date(wb,sheet_name,ly=True)
+    if not consumed or not actual:return None
+    expected=actual-datetime.timedelta(days=364)
+    if abs((consumed-expected).days)<=35:return consumed
+    # Some old outputs printed the current year over a genuine LY month/day.
+    if consumed.year==actual.year:
+        try:repaired=consumed.replace(year=expected.year)
+        except ValueError:return None
+        return repaired if abs((repaired-expected).days)<=14 else None
+    return consumed if abs((consumed-expected).days)<=35 else None
+
+
+def _strategy_last_completed_snapshot(wb,report_month=None,not_after=None,before_index=None):
+    if wb is None:return None
+    candidates=[]
+    for i,sn in enumerate(STRATEGY_SHEETS):
+        if before_index is not None and i>=before_index:continue
+        date=_strategy_snapshot_date(wb,sn)
+        if date is None or not _strategy_sheet_has_real_ty_data(wb,sn):continue
+        if not_after and date>not_after:continue
+        if report_month:
+            lower=report_month.replace(day=1)
+            upper=(lower.replace(day=28)+datetime.timedelta(days=4)).replace(day=1)+datetime.timedelta(days=7)
+            if not lower<=date<upper:continue
+        candidates.append((date,i,sn))
+    return max(candidates)[2] if candidates else None
+
+
+def _strategy_load_history_pool(service,hotel_id,hotel_name,report_month,primary=None):
+    reference=report_month.replace(year=report_month.year-1);pool=[]
+    for offset in (-1,0,1):
+        serial=reference.year*12+reference.month-1+offset
+        when=datetime.date(serial//12,serial%12+1,1)
+        book=primary if offset==0 and primary is not None else _load_wb_from_drive(service,hotel_id,hotel_name,'Strategy Report',when)
+        if book is not None:pool.append((when.strftime('%Y-%m'),book))
+    return pool
+
+
+def _strategy_setup_week_asof(previous_wb,report_month,sheet_name):
+    previous_month=(report_month.replace(day=1)-datetime.timedelta(days=1)).replace(day=1)
+    sn=_strategy_last_completed_snapshot(previous_wb,previous_month,datetime.date.today())
+    anchor=_strategy_snapshot_date(previous_wb,sn) if sn else None
+    i=STRATEGY_SHEETS.index(sheet_name)
+    return anchor+datetime.timedelta(days=7*(i+1)) if anchor else report_month+datetime.timedelta(days=7*i)
+
+
+def _strategy_history_candidates(pool):
+    candidates={}
+    for label,book in pool:
+        if book is None:continue
+        for sn in STRATEGY_SHEETS:
+            date=_strategy_snapshot_date(book,sn)
+            if not date or not _strategy_sheet_has_real_ty_data(book,sn):continue
+            item={'date':date,'sheet':sn,'label':label,'wb':book}
+            # Duplicated month-file overlap is one snapshot, not two weeks.
+            prefer=(date.strftime('%Y-%m') in str(label))
+            if date not in candidates or prefer:candidates[date]=item
+    return [candidates[d] for d in sorted(candidates)]
+
+
+def _strategy_select_history_snapshot(wb,sheet_name,pool,prev_month_wb,report_month,as_of):
+    candidates=_strategy_history_candidates(pool)
+    if not candidates:return None,'No dated historical Strategy snapshots with TY figures are available.'
+    index=STRATEGY_SHEETS.index(sheet_name)
+    prior=_strategy_last_completed_snapshot(wb,report_month,as_of,before_index=index)
+    consumed=None;gap=1;anchor_note=''
+    if prior:
+        consumed=_strategy_consumed_snapshot(wb,prior)
+        gap=index-STRATEGY_SHEETS.index(prior)
+        if consumed:anchor_note=f'after {prior} used {consumed:%b %d, %Y}'
+    if consumed is None:
+        prev_month=(report_month.replace(day=1)-datetime.timedelta(days=1)).replace(day=1)
+        prior=_strategy_last_completed_snapshot(prev_month_wb,prev_month,as_of)
+        if prior:
+            consumed=_strategy_consumed_snapshot(prev_month_wb,prior);gap=index+1
+            if consumed:anchor_note=f'after the previous month’s {prior} used {consumed:%b %d, %Y}'
+    if consumed:
+        # The next available chronological snapshot is mandatory; never reuse
+        # the previous closing snapshot just because its tab says Week 1.
+        remaining=[item for item in candidates if item['date']>consumed]
+        if len(remaining)<gap:return None,f'No next unused STLY snapshot is available {anchor_note}.'
+        chosen=remaining[gap-1]
+    else:
+        # Legacy reports may not have a usable LY header. Start from the
+        # comparable snapshot date, rather than blindly copying the same tab.
+        expected=as_of-datetime.timedelta(days=364)
+        chosen=min(candidates,key=lambda item:(abs((item['date']-expected).days),item['date']))
+        if abs((chosen['date']-expected).days)>7:return None,'No historical snapshot is within one reporting week of the comparable as-of date.'
+        anchor_note='by comparable as-of date; no usable prior consumed-snapshot date was found'
+    return chosen,f"STLY snapshot: {sheet_name} ← {chosen['label']} {chosen['sheet']} ({chosen['date']:%b %d, %Y}), {anchor_note}."
+
+
+def _strategy_save_history_record(wb,sheet_name,selection,as_of):
+    from openpyxl.packaging.custom import StringProperty
+    name='LinchrisStrategyHistory_'+sheet_name
+    if name in wb.custom_doc_props.names:del wb.custom_doc_props[name]
+    if selection:
+        record={'source_date':selection['date'].isoformat(),'source_sheet':selection['sheet'],
+                'source_label':selection['label'],'as_of':as_of.isoformat(),'rule':'next_unused_snapshot_v1'}
+        wb.custom_doc_props.append(StringProperty(name=name,value=json.dumps(record)))
+
+
+def _strategy_saved_source_sheet(current_wb,sheet_name,historical_wb):
+    record=_strategy_history_record(current_wb,sheet_name) if current_wb else {}
+    if not record:return sheet_name if sheet_name in historical_wb.sheetnames else None
+    try:date=datetime.date.fromisoformat(record['source_date'])
+    except (ValueError,KeyError,TypeError):return None
+    preferred=record.get('source_sheet')
+    for sn in ([preferred] if preferred in historical_wb.sheetnames else [])+[s for s in STRATEGY_SHEETS if s!=preferred]:
+        if _strategy_snapshot_date(historical_wb,sn)==date:return sn
+    return None
+
+
+def _extract_ly_data_from_wb(ly_wb, sheet_name, ty_wb=None, target_year=None,source_sheet_name=None):
     """Read prior-year Strategy TY values into current Strategy LY columns.
 
     Strategy-only STLY rule: for each current TY date, use the 52-week
     comparable source date (TY date - 364 days), which has the SAME weekday.  The source is
     always the prior Strategy report's TY columns (LY_FROM_TY), never its LY
-    columns.  Week/tab selection is handled elsewhere and is not changed here.
+    columns. Weekly snapshot selection follows the next unused historical as-of
+    date; daily rows within that snapshot retain the 364-day comparison.
 
     Example: Sun 11/01/2026 <- Sun 11/02/2025.
     Leap-year shifts naturally become +/-2 days when required to preserve DOW.
     """
-    if sheet_name not in ly_wb.sheetnames:
-        return {}
-
-    ly_ws = ly_wb[sheet_name]
+    source_sheet_name=source_sheet_name or _strategy_saved_source_sheet(ty_wb,sheet_name,ly_wb)
+    if source_sheet_name is None or source_sheet_name not in ly_wb.sheetnames:return {}
+    ly_ws=ly_wb[source_sheet_name]
     ly_col_map = detect_strategy_columns(ly_ws)
-    ly_date_map = _build_strategy_real_date_row_map(ly_wb, sheet_name)
+    current_context=getattr(ty_wb,'_strategy_calendar_context',{}).get(sheet_name) if ty_wb else None
+    seasonal=current_context['seasonal'] if current_context is not None else _strategy_is_seasonal(ty_wb or ly_wb,ly_wb)
+    anchor,row=_strategy_source_anchor(ly_wb,ly_ws,seasonal)
+    ly_date_map = _build_strategy_real_date_row_map(ly_wb, source_sheet_name,anchor_override=(anchor,row)) if anchor else {}
     if not ly_date_map:
         return {}
 
@@ -3001,20 +3322,8 @@ def _extract_ly_data_from_wb(ly_wb, sheet_name, ty_wb=None, target_year=None):
         # cross a calendar-year boundary.
         comparable = strategy_comparable_dow_date(ty_date)
 
-        if comparable in ly_date_map:
-            src_date = comparable
-        else:
-            # Defensive fallback for unusual/missing printed dates: keep the
-            # weekday exact and choose the closest available source row to the
-            # 52-week comparable date.  This remains Strategy-only.
-            candidates = [
-                d for d in source_dates
-                if d.weekday() == ty_date.weekday()
-                and abs((d - comparable).days) <= 7
-            ]
-            if not candidates:
-                continue
-            src_date = min(candidates, key=lambda d: (abs((d - comparable).days), d))
+        if comparable not in ly_date_map:continue
+        src_date=comparable
 
         src_row = ly_date_map[src_date]
         row_data = {}
@@ -3107,24 +3416,13 @@ def _strategy_sheet_has_real_ty_data(wb, sheet_name):
     return False
 
 
-def _strategy_audit_source_date(ly_wb, sheet_name, ty_date):
-    """Return the historical source date used for one Strategy TY date."""
-    ly_map = _build_strategy_real_date_row_map(ly_wb, sheet_name)
-    if not ly_map:
-        return None
-
-    comparable = strategy_comparable_dow_date(ty_date)
-    if comparable in ly_map:
-        return comparable
-
-    candidates = [
-        d for d in ly_map
-        if d.weekday() == ty_date.weekday()
-        and abs((d - comparable).days) <= 7
-    ]
-    if not candidates:
-        return None
-    return min(candidates, key=lambda d: (abs((d - comparable).days), d))
+def _strategy_audit_source_date(ly_wb, sheet_name, ty_date,current_wb=None):
+    sheet_name=_strategy_saved_source_sheet(current_wb,sheet_name,ly_wb)
+    if sheet_name is None:return None
+    anchor,row=_strategy_source_anchor(ly_wb,ly_wb[sheet_name],_strategy_is_seasonal(ly_wb))
+    mapping=_build_strategy_real_date_row_map(ly_wb,sheet_name,anchor_override=(anchor,row)) if anchor else {}
+    comparable=strategy_comparable_dow_date(ty_date)
+    return comparable if comparable in mapping else None
 
 
 def strategy_audit_workbook(
@@ -3153,10 +3451,10 @@ def strategy_audit_workbook(
         day=calendar.monthrange(report_month.year, report_month.month)[1]
     )
 
+    if _strategy_is_seasonal(current_wb,historical_wb):scope_start,scope_end=_strategy_season_window(report_month)
+
     for sheet_name in sheets:
         if sheet_name not in current_wb.sheetnames:
-            continue
-        if sheet_name not in historical_wb.sheetnames:
             continue
         if not _strategy_sheet_has_real_ty_data(current_wb, sheet_name):
             continue
@@ -3168,7 +3466,7 @@ def strategy_audit_workbook(
         current_date_map = _build_strategy_real_date_row_map(
             current_wb,
             sheet_name,
-            expected_year=report_month.year,
+            expected_year=scope_start.year,
         )
         current_date_map = {
             d: r for d, r in current_date_map.items()
@@ -3181,7 +3479,7 @@ def strategy_audit_workbook(
             historical_wb,
             sheet_name,
             ty_wb=current_wb,
-            target_year=report_month.year,
+            target_year=scope_start.year,
         )
         weeks_checked += 1
 
@@ -3195,6 +3493,7 @@ def strategy_audit_workbook(
                 historical_wb,
                 sheet_name,
                 ty_date,
+                current_wb=current_wb,
             )
 
             for field, expected in expected_row.items():
@@ -3451,12 +3750,15 @@ def _strategy_repair_drive_month(service, audit_record):
 
 
 def build_strategy_change_plan(df, wb, sheet_name, prev_month_wb=None, ly_wb=None,
-                               scope_start=None, scope_end=None):
+                               scope_start=None, scope_end=None,as_of=None):
     """Build strategy changes.
     prev_month_wb: in-memory previous month's SR workbook (for OTB Lst Wek on WKONE)
     ly_wb:         in-memory last year's SR workbook (for all LY columns, every week)
     """
-    today = datetime.date.today()
+    today = as_of or datetime.date.today()
+    context=getattr(wb,'_strategy_calendar_context',{}).get(sheet_name)
+    if context is None:context=_strategy_prepare_calendar(wb,sheet_name,today,df,ly_wb)
+    if context['seasonal']:scope_start,scope_end=context['start'],context['end']
     if scope_start is None:
         scope_start = today.replace(day=1)
     if scope_end is None:
@@ -3477,7 +3779,7 @@ def build_strategy_change_plan(df, wb, sheet_name, prev_month_wb=None, ly_wb=Non
     ly_only_fields = {"otb_lst_wk", "otb_ly_trans", "grp_pu_ly", "grp_npu_ly",
                       "trans_rev_ly", "grp_rev_ly", "grp_npu_rev_ly", "casino_ballroom_ly"}
     # Casino ballroom is optional — only some hotels (e.g., Hampton Beach) have it
-    optional_fields = {"casino_ballroom", "casino_ballroom_ly"}
+    optional_fields = {"casino_ballroom", "casino_ballroom_ly", "grp_npu_rev_ty"}
     missing = [f for f, c in col_map.items() if c is None and f not in ly_only_fields and f not in optional_fields]
     if missing:
         st.warning(f"Strategy: could not locate columns for: {', '.join(missing)}")
@@ -3493,24 +3795,20 @@ def build_strategy_change_plan(df, wb, sheet_name, prev_month_wb=None, ly_wb=Non
         # OTB data, not tab color (see first_undone_strategy_sheet: the same
         # color can mark a genuinely completed week OR sit untouched on a
         # never-used master template, so color alone can't tell "filled").
-        last_filled = None
-        for s in STRATEGY_SHEETS:
-            if s not in prev_month_wb.sheetnames:
-                continue
-            pcol_map = detect_strategy_columns(prev_month_wb[s])
-            potb_col = pcol_map.get("otb_trans")
-            if potb_col and any(isinstance(prev_month_wb[s].cell(r, potb_col).value, (int, float)) for r in range(5, 15)):
-                last_filled = s
-        src_sheet = last_filled or (STRATEGY_SHEETS[-1] if STRATEGY_SHEETS[-1] in prev_month_wb.sheetnames else None)
+        prev_report_month=(today.replace(day=1)-datetime.timedelta(days=1)).replace(day=1)
+        src_sheet=_strategy_last_completed_snapshot(prev_month_wb,prev_report_month,today)
         if src_sheet:
             prev_otb_map = _extract_otb_trans_by_date(prev_month_wb, src_sheet, scope_start)
 
-    # LY data — every week, aligned by weekday rather than calendar date.
-    ly_data = {}
-    if ly_wb:
-        ly_data = _extract_ly_data_from_wb(
-            ly_wb, sheet_name, ty_wb=wb, target_year=scope_start.year
-        )
+    # Select the weekly snapshot chronologically, then match its daily rows.
+    history_pool=getattr(wb,'_strategy_history_pool',None) or [('historical',ly_wb)]
+    selection,history_note=_strategy_select_history_snapshot(wb,sheet_name,history_pool,prev_month_wb,today.replace(day=1),today)
+    context['history_snapshot_note']=history_note;context['history_checked']=True
+    _strategy_save_history_record(wb,sheet_name,selection,today)
+    ly_data={}
+    if selection:
+        ly_data=_extract_ly_data_from_wb(selection['wb'],sheet_name,ty_wb=wb,target_year=scope_start.year,source_sheet_name=selection['sheet'])
+    if context['seasonal']:context['missing_history_days']=sum(1 for d in date_row_map if scope_start<=d<=scope_end and d not in ly_data)
 
     # Ashworth Casino Ballroom TY/current events carry forward week-over-week.
     # Prior-year Casino events are sourced separately from ly_wb above.
@@ -3549,7 +3847,7 @@ def build_strategy_change_plan(df, wb, sheet_name, prev_month_wb=None, ly_wb=Non
     if lst_wk_col and prev_month_wb and src_sheet:
         prev_ws = prev_month_wb[src_sheet]
         prev_date_row, _ = find_otb_date_cell(prev_ws)
-        src_date = prev_ws.cell(prev_date_row, date_col).value if prev_date_row >= 1 else None
+        src_date = _strategy_snapshot_date(prev_month_wb,src_sheet)
         if src_date is None:
             # fallback: look in row above the lst_wk header in source
             for hr in range(2, 6):
@@ -3569,22 +3867,12 @@ def build_strategy_change_plan(df, wb, sheet_name, prev_month_wb=None, ly_wb=Non
 
     # As-of date above OTB LY TRANS header
     ly_trans_col = col_map.get("otb_ly_trans")
-    if ly_trans_col and ly_wb and sheet_name in ly_wb.sheetnames:
-        ly_ws_src = ly_wb[sheet_name]
-        ly_date_row, _ = find_otb_date_cell(ly_ws_src)
-        ly_src_date = ly_ws_src.cell(ly_date_row, date_col).value if ly_date_row >= 1 else None
-        if ly_src_date:
-            if isinstance(ly_src_date, datetime.datetime):
-                ly_src_date = ly_src_date.date()
-            hdr_row = next((r for r in range(2, 6) if str(ws.cell(r, ly_trans_col).value or "").strip()), 3)
-            label_row = hdr_row - 1
-            if label_row >= 1:
-                changes.append({
-                    "date": None, "row": label_row, "col": ly_trans_col,
-                    "label": "OTB LY Trans as-of date",
-                    "new_value": ly_src_date,
-                    "skip_reason": None,
-                })
+    if ly_trans_col:
+        ly_src_date=selection['date'] if selection else None
+        label_row=find_otb_date_cell(ws)[0]
+        if label_row>=1:
+            changes.append({'date':None,'row':label_row,'col':ly_trans_col,
+                            'label':'OTB LY Trans as-of date','new_value':ly_src_date,'skip_reason':None})
 
     # ── CSV-sourced TY columns (only when BOB uploaded) ──────────────────────
     # Uses ONLY this sheet's own date column (no WKONE fallback) — this is
@@ -3670,7 +3958,7 @@ def build_strategy_change_plan(df, wb, sheet_name, prev_month_wb=None, ly_wb=Non
     # from whatever the template last held (e.g. a day with no LY rates). Only
     # runs when last year's SR actually loaded AND we extracted LY data (not
     # just a regular weekly upload). Skip if ly_data is empty (extraction failed).
-    if ly_wb and ly_data:
+    if context.get('history_checked') or (ly_wb and ly_data):
         ly_field_labels = [
             ("otb_ly_trans",   "OTB LY Trans"),
             ("grp_pu_ly",      "GRP PU LY"),
@@ -3689,8 +3977,7 @@ def build_strategy_change_plan(df, wb, sheet_name, prev_month_wb=None, ly_wb=Non
                 if not dest_col or ly_field in row_ly:
                     continue
                 cur_val = ws.cell(excel_row, dest_col).value
-                if cur_val is None or is_formula(cur_val):
-                    continue
+                if cur_val is None:continue
                 changes.append({
                     "date": d, "row": excel_row, "col": dest_col,
                     "label": f"{ly_label} (no LY data — cleared)",
@@ -3698,13 +3985,14 @@ def build_strategy_change_plan(df, wb, sheet_name, prev_month_wb=None, ly_wb=Non
                 })
             if comp_ly_col_cur and "comp_set_ly" not in row_ly:
                 cur_val = ws.cell(excel_row, comp_ly_col_cur).value
-                if cur_val is not None and not is_formula(cur_val):
+                if cur_val is not None:
                     changes.append({
                         "date": d, "row": excel_row, "col": comp_ly_col_cur,
                         "label": "Comp Set LY (no LY data — cleared)",
                         "new_value": None, "skip_reason": None,
                     })
 
+    changes += _strategy_repair_totals(wb[sheet_name])
     return changes
 
 
@@ -3766,6 +4054,8 @@ def parse_rate_csv(file_bytes: bytes) -> pd.DataFrame:
             if c and not str(c).lower().startswith("unnamed:")
         ]
         df = df.loc[:, keep_cols]
+        date_cols=[c for c in df.columns if norm(c) in ('date','staydate','businessdate','arrivaldate')]
+        if len(date_cols)==1:df=df.rename(columns={date_cols[0]:'Date'})
         return df.dropna(how="all").reset_index(drop=True)
 
     # XLSX export
@@ -3960,6 +4250,59 @@ def _strategy_header_text(ws, col, header_rows=range(1, 5)):
     return " ".join(parts).strip()
 
 
+def _strategy_rate_name(value):
+    import unicodedata
+    text=unicodedata.normalize('NFKD',str(value or '')).encode('ascii','ignore').decode().upper()
+    for pattern,replacement in ((r'\bHTL\b','HOTEL'),(r'\bHGI\b','HILTON GARDEN INN'),(r'\bHIEXP\b','HOLIDAY INN EXPRESS'),(r'\bBW\b','BEST WESTERN'),(r'\bPTOWN\b','PROVINCETOWN'),(r'\bHARBOUR\b','HARBOR')):
+        text=re.sub(pattern,replacement,text)
+    text=re.sub(r'\b(?:19|20)\d{2}(?:\.0)?\b',' ',text)
+    text=re.sub(r'\b(?:RATE|RATES|CURRENT|TY)\b',' ',text)
+    return text
+
+
+def _strategy_rate_name_score(source,header):
+    from difflib import SequenceMatcher
+    a=_strategy_rate_name(source);b=_strategy_rate_name(header);na=_strategy_norm(a);nb=_strategy_norm(b)
+    if not na or not nb:return 0
+    if na==nb:return 100
+    if min(len(na),len(nb))>=5 and (na in nb or nb in na):return 90
+    ta=_strategy_name_tokens(a);tb=_strategy_name_tokens(b);shared=ta&tb
+    if shared and (ta<=tb or tb<=ta):
+        if len(shared)>=2:return 85
+        if max(map(len,shared))>=5:return 75
+    if len(shared)>=2:return 80
+    if min(len(na),len(nb))>=6 and SequenceMatcher(None,na,nb).ratio()>=0.90:return 72
+    return 0
+
+
+def _strategy_rate_band(ws):
+    """Only current rate-shopping headers, excluding LY rates and financial tables."""
+    restriction=_find_restrictions_col(ws) or find_restrictions_col(ws)
+    end=detect_strategy_columns(ws).get('trans_rev_ty') or ws.max_column+1
+    start=restriction+1 if restriction else 4
+    out=[]
+    for c in range(start,end):
+        header=_strategy_header_text(ws,c,header_rows=(3,4))
+        if not header:header=_strategy_header_text(ws,c,header_rows=(2,))
+        if not header or '#' in header or is_formula(header):continue
+        if re.search(r'\b(?:19|20)\d{2}(?:\.0)?\b',header):continue
+        if re.search(r'\b(?:LY|STLY|LAST\s*YEAR|PRIOR\s*YEAR)\b',header,re.I):continue
+        if any(word in _strategy_norm(header) for word in ('REVENUE','OCCUPANCY','RESTRICTION')):continue
+        out.append((c,header))
+    return out
+
+
+def _strategy_unique_rate_match(ws,names):
+    ranked=[]
+    for col,header in _strategy_rate_band(ws):
+        score=max((_strategy_rate_name_score(name,header) for name in names),default=0)
+        if score>=70:ranked.append((score,col,header))
+    ranked.sort(reverse=True)
+    if not ranked:return None,None,'no matching header'
+    if len(ranked)>1 and ranked[0][0]-ranked[1][0]<6:return None,None,'ambiguous hotel headers'
+    return ranked[0][1],ranked[0][2],'matched hotel header'
+
+
 def find_strategy_hotel_rate_restriction_cols(ws, hotel_name):
     """Find current SNT Rate + Restrictions columns.
 
@@ -4014,36 +4357,33 @@ def find_strategy_hotel_rate_restriction_cols(ws, hotel_name):
             f"Could not locate Restrictions for '{hotel_name}'."
         )
 
-    rate_col = restric_col + 1
-    if rate_col > ws.max_column:
-        return None, restric_col, (
-            f"Restrictions found in col {restric_col}, but there is no "
-            f"column to its right for '{hotel_name}' rate."
-        )
-
-    resolved_header = _strategy_header_text(ws, rate_col)
-    return rate_col, restric_col, (
-        f"Strategy structural mapping for '{hotel_name}': "
-        f"restrictions col {restric_col}, own rate col {rate_col} "
-        f"('{resolved_header}')"
-    )
+    aliases=_strategy_hotel_aliases(hotel_name)|{str(hotel_name or ''),str(_strategy_resolve_header_value(ws,1,1) or '')}
+    rate_col,header,reason=_strategy_unique_rate_match(ws,aliases)
+    if rate_col:return rate_col,restric_col,f"SNT rate → {get_column_letter(rate_col)} ({header}); restrictions → {get_column_letter(restric_col)}."
+    # A generic own-rate label is also unambiguous. Never overwrite another
+    # named competitor merely because it is the first column after Restrictions.
+    generic={'HOTELRATE','OWNRATE','OURRATE','BARRATE','CURRENTRATE','OURHOTEL','SELECTEDHOTEL'}
+    matches=[(c,h) for c,h in _strategy_rate_band(ws) if _strategy_norm(h) in generic]
+    if len(matches)==1:return matches[0][0],restric_col,f"SNT own-rate header matched in {get_column_letter(matches[0][0])}; restrictions in {get_column_letter(restric_col)}."
+    return None,restric_col,f"SNT rate not mapped for {hotel_name}: {reason}. Existing named competitors were preserved."
 
 
 def parse_lighthouse_rates_xlsx(file_bytes):
     """Parse a Lighthouse rate-shopping workbook."""
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
-    if "Rates" not in wb.sheetnames:
-        raise ValueError("Lighthouse workbook does not contain a 'Rates' tab.")
-
-    ws = wb["Rates"]
+    rate_sheet=next((sn for sn in wb.sheetnames if _strategy_norm(sn) in ('RATES','RATESHOPPING','HOTELRATES')),None)
+    if rate_sheet is None:raise ValueError("Lighthouse workbook does not contain a Rates tab.")
+    ws=wb[rate_sheet]
     header_row = None
     date_col = None
     for r in range(1, min(ws.max_row, 20) + 1):
         row_vals = [str(ws.cell(r, c).value or "").strip().lower()
                     for c in range(1, ws.max_column + 1)]
-        if "date" in row_vals and "day" in row_vals:
+        normalized=[_strategy_norm(v) for v in row_vals]
+        dates=[i for i,v in enumerate(normalized) if v in ('DATE','STAYDATE','ARRIVALDATE')]
+        if dates and sum(bool(v) for v in normalized)>=3:
             header_row = r
-            date_col = row_vals.index("date") + 1
+            date_col = dates[0] + 1
             break
 
     if header_row is None or date_col is None:
@@ -4052,11 +4392,11 @@ def parse_lighthouse_rates_xlsx(file_bytes):
         )
 
     hotel_cols = {}
-    for c in range(date_col + 2, ws.max_column + 1):
+    for c in range(1, ws.max_column + 1):
         name = str(ws.cell(header_row, c).value or "").strip()
         if not name:
             continue
-        if _strategy_norm(name) in {"RATECHANGES", "GUESTS", "UPDATED", "MARKETDEMAND"}:
+        if _strategy_norm(name) in {"DATE","STAYDATE","ARRIVALDATE","DAY","DAYOFWEEK","RATECHANGES", "GUESTS", "UPDATED", "MARKETDEMAND"}:
             continue
         hotel_cols[c] = name
 
@@ -4128,30 +4468,8 @@ def find_strategy_compset_rate_col(ws, lighthouse_hotel):
     Only rows 1-4 are considered header rows. Extra Lighthouse competitors
     that are not already present in the Strategy Report are ignored.
     """
-    header_max_row = min(4, ws.max_row)
-
-    def combined(col):
-        return _strategy_header_text(
-            ws,
-            col,
-            header_rows=range(1, header_max_row + 1),
-        )
-
-    candidates = []
-    for c in range(1, ws.max_column + 1):
-        header = combined(c)
-        if not header:
-            continue
-        compact = re.sub(r"[^A-Z]", "", header.upper())
-        if compact.startswith("RESTRIC"):
-            continue
-        if _strategy_names_match(lighthouse_hotel, header):
-            candidates.append((c, header))
-
-    if not candidates:
-        return None, None
-
-    return min(candidates, key=lambda x: x[0])
+    col,header,_=_strategy_unique_rate_match(ws,[lighthouse_hotel])
+    return col,header
 
 
 
@@ -4248,7 +4566,7 @@ def build_lighthouse_compset_change_plan(lighthouse_data, wb, sheet_name, hotel_
         return [], []
 
     ws = wb[sheet_name]
-    date_row_map = build_date_row_map(wb, prefer_sheet=sheet_name)
+    date_row_map = build_date_row_map(wb, prefer_sheet=sheet_name,fallback_to_wkone=False)
     if not date_row_map:
         return [], ["Lighthouse: no Strategy Report date rows could be mapped."]
 
@@ -4288,17 +4606,24 @@ def build_lighthouse_compset_change_plan(lighthouse_data, wb, sheet_name, hotel_
                 continue
             matched[lh_hotel] = rate_col
 
+    date_counts={}
+    for entry in lighthouse_data.get('rows',[]):
+        date=parse_any_date(entry.get('date'));date_counts[date]=date_counts.get(date,0)+1
+    duplicate_dates={d for d,count in date_counts.items() if d and count>1}
+    if duplicate_dates:warnings.append(f'Lighthouse: {len(duplicate_dates)} duplicate source date(s) were skipped; export one row per stay date.')
+    matched_dates=set()
     for entry in lighthouse_data.get("rows", []):
-        d = entry.get("date")
+        d = parse_any_date(entry.get("date"))
+        if d in duplicate_dates:continue
         if d not in date_row_map:
             continue
-        excel_row = date_row_map[d]
+        excel_row = date_row_map[d];matched_dates.add(d)
 
         for lh_hotel, value in entry.get("rates", {}).items():
             rate_col = matched.get(lh_hotel)
             if not rate_col:
                 continue
-            skip = "formula" if is_formula(ws.cell(excel_row, rate_col).value) else None
+            skip = None  # Current source rates replace copied week-link formulas.
             changes.append({
                 "date": d,
                 "row": excel_row,
@@ -4323,6 +4648,9 @@ def build_lighthouse_compset_change_plan(lighthouse_data, wb, sheet_name, hotel_
         warnings.append(
             "Lighthouse compset ignored (not already in Strategy Report or ambiguous): " + ", ".join(ignored)
         )
+    if matched:warnings.append('Lighthouse destinations: '+', '.join(f'{name} → {get_column_letter(col)}' for name,col in matched.items()))
+    warnings.append(f'Lighthouse: {len(matched_dates)} dates matched the selected tab; {len(changes)} rate cells queued.')
+    if not matched_dates:warnings.append('Lighthouse upload has no dates in this Strategy calendar; check the export date range.')
     return changes, warnings
 
 
@@ -4437,7 +4765,7 @@ def _snt_rate_and_mlos_from_row(row):
                     or nh == "mlos"
                     or "minlos" in nh
                 )
-                if is_mlos:
+                if is_mlos and not any(part in nh for part in ('through','advance','maximum','maxstay')):
                     v = _snt_rate_numeric(val)
                     if v is not None:
                         mlos = v
@@ -4454,31 +4782,9 @@ def _find_restrictions_col(ws):
     if ws is None:
         return None
 
-    for r in range(1, min(ws.max_row, 4) + 1):
-        for c in range(1, min(ws.max_column, 60) + 1):
-            value = ws.cell(r, c).value
-            if value is None:
-                continue
-            label = re.sub(r"\s+", " ", str(value).strip()).lower()
-            if label in {
-                "restrictions",
-                "restriction",
-                "restrictions / mlos",
-                "restriction / mlos",
-                "mlos / restrictions",
-                "mlos/restrictions",
-            }:
-                return c
-
-    for r in range(1, min(ws.max_row, 4) + 1):
-        for c in range(1, min(ws.max_column, 60) + 1):
-            value = ws.cell(r, c).value
-            if value is None:
-                continue
-            label = re.sub(r"\s+", " ", str(value).strip()).lower()
-            if "restrict" in label:
-                return c
-
+    for c in range(1,min(ws.max_column,80)+1):
+        label=re.sub(r'[^a-z]','',''.join(str(_strategy_resolve_header_value(ws,r,c) or '') for r in (3,4)).lower())
+        if ('rest' in label and 'tion' in label) or label in ('mlos','minlos','minimumstay','minstay','restr','restric','lengthofstay','minlengthofstay','minimumlengthofstay'):return c
     return None
 
 
@@ -4488,7 +4794,7 @@ def build_rates_change_plan(rate_df, wb, sheet_name, hotel_name=None):
     prev_month_start = (today.replace(day=1) - datetime.timedelta(days=1)).replace(day=1)
     scope_start = prev_month_start
 
-    date_row_map = build_date_row_map(wb, prefer_sheet=sheet_name)
+    date_row_map = build_date_row_map(wb, prefer_sheet=sheet_name,fallback_to_wkone=False)
     # Cover the sheet's actual date range, not a hardcoded Dec 31 — the SR's
     # rolling 12 months usually crosses into the next calendar year (e.g. a
     # July setup runs into next June), and a hardcoded year-end cutoff was
@@ -4519,6 +4825,10 @@ def build_rates_change_plan(rate_df, wb, sheet_name, hotel_name=None):
     if not restric_col:
         warnings.append(f"Could not locate the Restrictions column for selected hotel '{effective_hotel_name or 'Unknown'}'; restrictions will not be changed.")
 
+    source_dates=rate_df['Date'].map(parse_any_date) if 'Date' in rate_df else pd.Series(dtype=object)
+    duplicate_dates=set(source_dates[source_dates.duplicated(keep=False)].dropna())
+    if duplicate_dates:warnings.append(f'Rates & Restrictions: {len(duplicate_dates)} duplicate date(s) skipped; export one rate/room type per stay date.')
+    has_mlos_header=any(re.sub(r'[^a-z]','',str(c).lower()) in ('minlengthofstay','minimumlengthofstay','minimumstay','minstay','mlos','minlos') for c in rate_df.columns)
     usable_date_rows = 0
     usable_rate_rows = 0
     usable_restriction_rows = 0
@@ -4537,7 +4847,7 @@ def build_rates_change_plan(rate_df, wb, sheet_name, hotel_name=None):
                     d = parsed.date()
             except Exception:
                 d = None
-        if d is None:
+        if d is None or d in duplicate_dates:
             continue
         if d < scope_start or d > scope_end:
             continue
@@ -4555,18 +4865,14 @@ def build_rates_change_plan(rate_df, wb, sheet_name, hotel_name=None):
 
         if hotel_col and double_val is not None:
             existing = ws.cell(excel_row, hotel_col).value
-            skip = (
-                "formula"
-                if is_formula(existing) and "!" not in str(existing)
-                else None
-            )
+            skip = None  # Authoritative selected-hotel rate replaces stale links.
             changes.append({
                 "date": d, "row": excel_row, "col": hotel_col,
                 "label": "Hotel Rate (SNT)", "new_value": double_val,
                 "skip_reason": skip
             })
-        if restric_col and mlos_val is not None:
-            skip = "formula" if is_formula(ws.cell(excel_row, restric_col).value) else None
+        if restric_col and has_mlos_header:
+            skip = None  # A blank source MLOS clears last week's restriction.
             changes.append({
                 "date": d, "row": excel_row, "col": restric_col,
                 "label": "Restrictions (MLOS)", "new_value": mlos_val,
@@ -4574,6 +4880,9 @@ def build_rates_change_plan(rate_df, wb, sheet_name, hotel_name=None):
             })
 
     if rate_df is not None and len(rate_df):
+        provided={d for d in source_dates if d is not None and d not in duplicate_dates}
+        outside=[d for d in date_row_map if scope_start<=d<=scope_end and d not in provided]
+        if outside:warnings.append(f'Rates & Restrictions: {len(outside)} Strategy date(s) are outside the uploaded daily data; those existing rate/restriction cells were not changed.')
         warnings.append(
             "Rates & Restrictions parsed: "
             f"{len(rate_df)} source rows · "
@@ -18765,13 +19074,8 @@ def resolve_drive_workbook(service, hotel_id: str, hotel_name: str, workbook_typ
 
 
 def _count_sheet_data_rows(ws):
-    """Count how many data rows exist from row 5 downward by finding the last
-    row that has any non-empty content across the first 10 columns."""
-    last_row = 4
-    for r in range(5, ws.max_row + 1):
-        if any(ws.cell(r, c).value is not None for c in range(1, 11)):
-            last_row = r
-    return max(0, last_row - 4)  # number of rows starting from row 5
+    first,end,_=_strategy_grid_bounds(ws)
+    return max(0,end-first+1)
 
 
 def restructure_sr_dates(wb, target_month):
@@ -18783,6 +19087,11 @@ def restructure_sr_dates(wb, target_month):
     Col 3 (TY date):   starts at day 1 of target_month, this year
     Row count matches the master — hotels open only part of the year have fewer rows.
     """
+    if _strategy_is_seasonal(wb):
+        for sn in STRATEGY_SHEETS:
+            if sn in wb.sheetnames:_strategy_prepare_calendar(wb,sn,target_month)
+        return
+
     ty_start = target_month
     ly_start = datetime.date(ty_start.year - 1, ty_start.month, 2)
 
@@ -26409,8 +26718,175 @@ def _weekly_apply_hilton_jobs(service,jobs,undo_key):
     return saved,errors+apply_errors
 
 
+def _strategy_cleanup_source_payload(wb,cached_wb,sheet_name,report_month):
+    """Recover existing inputs by the original daily sequence, before rebasing."""
+    ws=wb[sheet_name]
+    # Older updates overwrote the Group TY revenue subheader with numeric zero.
+    # Recover its identity before reading the saved money column.
+    for c in range(4,ws.max_column):
+        top=str(ws.cell(3,c).value or '').strip().upper();bottom=str(ws.cell(4,c).value or '').strip().upper()
+        right=' '.join(str(ws.cell(r,c+1).value or '') for r in (3,4)).upper()
+        if top=='GRP TY' and bottom in ('','0','0.0') and 'GRP LY' in right and 'REV' in right:ws.cell(4,c).value='REV'
+    anchor,row=_strategy_first_date(wb,ws,_strategy_ty_date_column(ws,wb))
+    if anchor is None:raise ValueError(f'{sheet_name}: no confirmed starting date; source uploads are needed.')
+    asof=_strategy_snapshot_date(wb,sheet_name) or report_month
+    # A December-starting old output placed April inputs farther down the
+    # sheet. Keep that real offset; changing its first row to April would move
+    # December zeroes into April and lose the actual April figures.
+    if anchor.month==4:
+        year=asof.year+1 if asof.month==12 else asof.year
+    else:year=asof.year
+    try:anchor=anchor.replace(year=year)
+    except ValueError:anchor=anchor.replace(year=year,day=28)
+    mapping=_build_strategy_real_date_row_map(wb,sheet_name,anchor_override=(anchor,row))
+    cols=detect_strategy_columns(ws);rate_cols=_strategy_rate_band(ws)
+    restriction=_find_restrictions_col(ws) or find_restrictions_col(ws)
+    fields={k:c for k,c in cols.items() if c and (k in STRATEGY_CSV_COLS or k=='grp_npu_rev_ty')}
+    missing=[key for key in STRATEGY_CSV_COLS if not cols.get(key)]
+    if missing:raise ValueError(f'{sheet_name}: saved TY headers could not be identified for '+', '.join(missing)+'. Preview stopped to preserve the existing figures.')
+    start,end=_strategy_season_window(report_month,closed=True)
+    payload={};formula_gaps=0
+    for date,r in mapping.items():
+        if not start<=date<=end:continue
+        values={};rates={}
+        for key,c in fields.items():
+            value=ws.cell(r,c).value
+            if is_formula(value):
+                value=cached_wb[sheet_name].cell(r,c).value
+                if value is None:formula_gaps+=1
+            if value is not None:values[key]=value
+        for c,header in rate_cols:
+            value=ws.cell(r,c).value
+            if is_formula(value):value=cached_wb[sheet_name].cell(r,c).value
+            if value is not None:rates[header]=value
+        restriction_value=ws.cell(r,restriction).value if restriction else None
+        if is_formula(restriction_value):restriction_value=cached_wb[sheet_name].cell(r,restriction).value
+        payload[date]={'inputs':values,'rates':rates,'restriction':restriction_value}
+    if not any(any(key in item['inputs'] for key in STRATEGY_CSV_COLS) for item in payload.values()):raise ValueError(f'{sheet_name}: no saved April–November TY inputs could be recovered. Rebuild from that week’s raw files.')
+    return payload,formula_gaps
+
+
+def _strategy_seasonal_cleanup_workbook(wb,cached_wb,history_pool,prev_month_wb,report_month):
+    """Targeted legacy cleanup; preserve saved TY inputs and recompute STLY."""
+    completed=[sn for sn in STRATEGY_SHEETS if sn in wb.sheetnames and _strategy_sheet_has_real_ty_data(wb,sn)
+               and _strategy_snapshot_date(wb,sn) and report_month<=_strategy_snapshot_date(wb,sn)<report_month+datetime.timedelta(days=38)]
+    if not completed:raise ValueError('No completed December week snapshots were found; nothing was changed.')
+    payloads={sn:_strategy_cleanup_source_payload(wb,cached_wb,sn,report_month) for sn in completed}
+    dates={sn:_strategy_snapshot_date(wb,sn) for sn in completed}
+    wb._strategy_history_pool=history_pool;rows=[];ready=True
+    for sn in STRATEGY_SHEETS:
+        if sn not in wb.sheetnames:continue
+        context=_strategy_prepare_calendar(wb,sn,dates.get(sn,report_month),history=history_pool[0][1] if history_pool else None,mode='seasonal',closed=True)
+        ws=wb[sn];mapping=build_date_row_map(wb,sn,fallback_to_wkone=False);cols=detect_strategy_columns(ws)
+        if sn not in completed:
+            clear_cols={c for key,c in cols.items() if c and (key in STRATEGY_CSV_COLS or key in LY_FROM_TY or key in ('otb_lst_wk','grp_npu_rev_ty'))}
+            clear_cols.update(c for c,_ in _strategy_rate_band(ws))
+            _,ly_rate=detect_comp_set_columns(ws,cols)
+            if ly_rate:clear_cols.add(ly_rate)
+            restriction=_find_restrictions_col(ws)
+            if restriction:clear_cols.add(restriction)
+            for r in mapping.values():
+                for c in clear_cols:ws.cell(r,c).value=None
+            _strategy_repair_totals(ws)
+            dr,dc=find_otb_date_cell(ws);ws.cell(dr,dc).value=None
+            ly_col=cols.get('otb_ly_trans')
+            if ly_col:ws.cell(dr,ly_col).value=None
+            ws.sheet_properties.tabColor=None
+            _strategy_save_history_record(wb,sn,None,report_month)
+            rows.append({'Week':sn,'Action':'Calendar only; week not completed','Dates with missing TY inputs':0,'Missing historical dates':0})
+            continue
+        payload,formula_gaps=payloads[sn];restored=0;missing_ty=0
+        input_fields={key:c for key,c in cols.items() if c and (key in STRATEGY_CSV_COLS or key=='grp_npu_rev_ty')}
+        restriction=_find_restrictions_col(ws) or find_restrictions_col(ws)
+        for date,r in mapping.items():
+            item=payload.get(date,{'inputs':{},'rates':{},'restriction':None})
+            if any(key not in item['inputs'] for key in input_fields if key in STRATEGY_CSV_COLS):missing_ty+=1
+            for key,c in input_fields.items():
+                ws.cell(r,c).value=item['inputs'].get(key)
+                if key in item['inputs']:restored+=1
+            if restriction:ws.cell(r,restriction).value=item['restriction']
+            for header,value in item['rates'].items():
+                c,_,_=_strategy_unique_rate_match(ws,[header])
+                if c:ws.cell(r,c).value=value
+        # Keep the original snapshot date, not today's date, for every repaired week.
+        changes=build_strategy_change_plan(None,wb,sn,prev_month_wb=prev_month_wb,
+            ly_wb=history_pool[0][1] if history_pool else None,scope_start=context['start'],scope_end=context['end'],as_of=dates[sn])
+        apply_strategy_changes(wb,sn,changes)
+        record=_strategy_history_record(wb,sn)
+        if not record or formula_gaps:ready=False
+        rows.append({'Week':sn,'Action':'Rebase dates, preserve TY and repair STLY','Snapshot':dates[sn],
+            'Historical snapshot':record.get('source_date','NOT AVAILABLE'),'Historical file':record.get('source_label',''),
+            'Historical week':record.get('source_sheet',''),'TY cells preserved':restored,'Dates with missing TY inputs':missing_ty,
+            'Missing historical dates':context.get('missing_history_days',0),'Uncached TY formulas':formula_gaps,
+            'Details':context.get('history_snapshot_note','')})
+    return rows,ready
+
+
+def _strategy_seasonal_cleanup_preview(service,hotel_name,hotel_id):
+    month=datetime.date(2026,12,1)
+    result,error=_resolve_drive_workbook_session_cached(service,hotel_id,hotel_name,'Strategy Report',month,force_refresh=True)
+    if error or not result:raise ValueError(error or 'December 2026 Strategy workbook was not found.')
+    fid,name=result;raw,revision=_weekly_download_snapshot(service,fid)
+    wb=openpyxl.load_workbook(io.BytesIO(raw),keep_vba=name.lower().endswith('.xlsm'))
+    cached=openpyxl.load_workbook(io.BytesIO(raw),data_only=True)
+    pool=[]
+    for when in (datetime.date(2025,11,1),datetime.date(2025,12,1),datetime.date(2026,1,1)):
+        book=_load_wb_from_drive(service,hotel_id,hotel_name,'Strategy Report',when)
+        if book is not None:pool.append((when.strftime('%Y-%m'),book))
+    prev=_load_wb_from_drive(service,hotel_id,hotel_name,'Strategy Report',datetime.date(2026,11,1),data_only=False)
+    rows,ready=_strategy_seasonal_cleanup_workbook(wb,cached,pool,prev,month)
+    out=io.BytesIO();wb.save(out)
+    return {'hotel':hotel_name,'file_id':fid,'file_name':name,'source_revision':revision,
+            'original_wb_bytes':raw,'wb_bytes':out.getvalue(),'rows':rows,'ready':ready}
+
+
+def _strategy_save_seasonal_cleanup(service,plan):
+    _weekly_assert_unchanged(service,plan)
+    metadata=service.files().get(fileId=plan['file_id'],fields='parents',supportsAllDrives=True).execute()
+    parents=metadata.get('parents',[])
+    if len(parents)!=1:raise ValueError('Could not identify the report folder for its backup; cleanup was not saved.')
+    extension='.xlsm' if plan['file_name'].lower().endswith('.xlsm') else '.xlsx'
+    backup_name='Strategy cleanup backup '+plan.get('hotel','')+' '+plan['file_id']+' '+datetime.datetime.now().strftime('%Y%m%d_%H%M%S')+extension
+    backup_id,_=drive_copy_file(service,plan['file_id'],backup_name,parents[0])
+    if not backup_id:raise ValueError('Backup was not created; cleanup was not saved.')
+    _weekly_assert_unchanged(service,plan)
+    drive_upload(service,plan['file_id'],plan['wb_bytes'],plan['file_name'])
+    return backup_id
+
+
+def render_strategy_seasonal_cleanup(hotels):
+    if not st.checkbox('Show December 2026 seasonal Strategy cleanup',key='strategy_season_cleanup_show'):return
+    st.markdown('**December 2026 seasonal Strategy cleanup**')
+    st.caption('Targeted cleanup for Provincetown Inn and Surfside: repairs all December week calendars together, preserves recoverable TY inputs by date, rebuilds STLY using snapshot continuity, and repairs formatting/totals. No raw uploads needed for figures already saved in the workbook. Each save creates a separate Drive backup.')
+    options={name:fid for name,fid in hotels if ('SURFSIDE' in _strategy_norm(name) or ('PROVINCETOWN' in _strategy_norm(name) and 'INN' in _strategy_norm(name)))}
+    names=st.multiselect('Hotels for December seasonal cleanup',list(options),default=list(options),key='strategy_season_cleanup_hotels')
+    if st.button('Preview December seasonal cleanup',disabled=not names,key='strategy_season_cleanup_preview'):
+        plans=[]
+        for name in names:
+            try:plans.append(_strategy_seasonal_cleanup_preview(get_drive_service(),name,options[name]))
+            except Exception as exc:st.error(name+': '+str(exc))
+        st.session_state['strategy_season_cleanup_plans']=plans
+    plans=st.session_state.get('strategy_season_cleanup_plans',[])
+    active=[p for p in plans if p['hotel'] in names]
+    for plan in active:
+        st.markdown('**'+plan['hotel']+' — '+plan['file_name']+'**')
+        st.dataframe(pd.DataFrame(plan['rows']),use_container_width=True,hide_index=True)
+        if not plan['ready']:st.warning('This report cannot be saved yet: a historical snapshot or cached TY formula result is missing. Source files are needed for the flagged week.')
+        if any(r.get('Dates with missing TY inputs',0) or r.get('Missing historical dates',0) for r in plan['rows']):st.warning('Dates with no saved figures remain blank; check the missing-date counts in this preview.')
+    ready=[p for p in active if p['ready'] and not p.get('saved')]
+    if st.button('Back up and save prepared December cleanups to Drive',disabled=not ready,key='strategy_season_cleanup_save'):
+        for plan in ready:
+            try:
+                backup=_strategy_save_seasonal_cleanup(get_drive_service(),plan);plan['saved']=True;plan['backup_id']=backup
+                st.success(plan['hotel']+': December Strategy repaired.')
+            except Exception as exc:st.error(plan['hotel']+': '+str(exc))
+    for plan in active:
+        if plan.get('backup_id'):st.markdown(f"[{plan['hotel']} — original workbook backup](https://drive.google.com/file/d/{plan['backup_id']}/view)")
+
+
 def _render_snt_weekly_update(hotels,allowed_wbs,preview_mode=False):
     if not hotels:st.info('No StayNTouch hotels found.');return
+    render_strategy_seasonal_cleanup(hotels)
     mode=st.radio('StayNTouch weekly updates',['One hotel','Multiple hotels'],horizontal=True,key='weekly_snt_mode')
     by_name={name:fid for name,fid in hotels}
     if mode=='One hotel':
@@ -26497,6 +26973,13 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
                 forecast_months_out = st.number_input('Future Forecast months to include', min_value=0, max_value=12, value=1, step=1, key=ui_key + 'drive_fcst_months_out', help='0 updates only the current Forecast. Choose 1 for next month, 2 for the next two months, etc. For October, choose 2 to include November and December. Missing Forecast workbooks are created automatically.')
         with opt_col2:
             start_new_month = st.checkbox('Set up new month', key=ui_key + 'drive_new_month')
+    strategy_calendar_mode='auto';strategy_closed=False;strategy_week='Automatic'
+    if 'Strategy Report' in (wb_sels or []):
+        strategy_week=st.selectbox('Strategy week to update',['Automatic']+STRATEGY_SHEETS,key=ui_key+'drive_strategy_week')
+        calendar_label=st.selectbox('Strategy calendar',['Automatic','April–November seasonal','Year-round'],key=ui_key+'drive_strategy_calendar')
+        strategy_calendar_mode={'Automatic':'auto','April–November seasonal':'seasonal','Year-round':'year_round'}[calendar_label]
+        strategy_closed=st.checkbox('Hotel has closed for the season — start Strategy on April 1',value=False,key=ui_key+'drive_strategy_closed',help='When checked, start Strategy tracking on April 1 of the upcoming operating season, skipping the closed months. This overrides the calendar selection for this build.')
+
     if start_new_month:
         with st.container(border=True):
             today = datetime.date.today()
@@ -26603,11 +27086,14 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
                             num_rows = _count_sheet_data_rows(first_ws) if first_ws else 365
                             full_scope_start = setup_month_dt
                             full_scope_end = setup_month_dt + datetime.timedelta(days=max(0, num_rows - 1))
+                            wb._strategy_history_pool=_strategy_load_history_pool(svc,hotel_id_nm,hotel_sel,setup_month_dt,ly_sr_wb)
                             total_written = 0
                             for sheet_name in STRATEGY_SHEETS:
                                 if sheet_name not in wb.sheetnames:
                                     continue
-                                changes = build_strategy_change_plan(None, wb, sheet_name, prev_month_wb=prev_month_sr_wb, ly_wb=ly_sr_wb, scope_start=full_scope_start, scope_end=full_scope_end)
+                                week_asof=_strategy_setup_week_asof(prev_month_sr_wb,setup_month_dt,sheet_name)
+                                _strategy_prepare_calendar(wb,sheet_name,week_asof,history=ly_sr_wb,mode=strategy_calendar_mode,closed=strategy_closed)
+                                changes = build_strategy_change_plan(None, wb, sheet_name, prev_month_wb=prev_month_sr_wb, ly_wb=ly_sr_wb, scope_start=full_scope_start, scope_end=full_scope_end,as_of=week_asof)
                                 apply_strategy_changes(wb, sheet_name, changes)
                                 total_written += len([c for c in changes if not c.get('skip_reason')])
                             strip_tables(wb)
@@ -26629,19 +27115,25 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
                         except Exception as e:
                             st.error(f'Reset error: {e}')
 
-    def build_all_plans(svc, hotel_sel, hotel_id, wb_sels, df, rate_df, forecast_months_out=0, npu_compare_df=None, lighthouse_data=None):
+    def build_all_plans(svc, hotel_sel, hotel_id, wb_sels, df, rate_df, forecast_months_out=0, npu_compare_df=None, lighthouse_data=None, strategy_calendar_mode='auto', strategy_closed=False, strategy_week='Automatic'):
         today = datetime.date.today()
         current_month = today.replace(day=1)
         all_plans = {}
         grp_npu_rev_override = compute_grp_npu_rev_override(df, npu_compare_df)
         prev_month_sr_wb = None
         ly_sr_wb = None
+        strategy_history_pool=[]
         if 'Strategy Report' in wb_sels:
             prev_month_dt = (current_month - datetime.timedelta(days=1)).replace(day=1)
             ly_month_dt = current_month.replace(year=current_month.year - 1)
             prev_month_sr_wb = _load_wb_from_drive(svc, hotel_id, hotel_sel, 'Strategy Report', prev_month_dt, data_only=False)
             ly_sr_wb = _load_wb_from_drive(svc, hotel_id, hotel_sel, 'Strategy Report', ly_month_dt)
-            st.info(f"Strategy references · Previous month ({prev_month_dt:%b %Y}): {('found' if prev_month_sr_wb else 'not found — Last Week OTB will stay blank')} · Last year ({ly_month_dt:%b %Y}): {('found' if ly_sr_wb else 'not found — LY fields will stay blank')}")
+            for offset in (-1,0,1):
+                serial=ly_month_dt.year*12+ly_month_dt.month-1+offset
+                history_month=datetime.date(serial//12,serial%12+1,1)
+                book=ly_sr_wb if offset==0 else _load_wb_from_drive(svc,hotel_id,hotel_sel,'Strategy Report',history_month)
+                if book is not None:strategy_history_pool.append((history_month.strftime('%Y-%m'),book))
+            st.info(f"Strategy references · Previous month ({prev_month_dt:%b %Y}): {('found' if prev_month_sr_wb else 'not found — Last Week OTB will stay blank')} · Last year ({ly_month_dt:%b %Y}): {('found' if ly_sr_wb else 'not found; adjacent-month snapshots checked')}")
         for wb_type in wb_sels:
             created_now = False
             if wb_type == NEXT_YEAR_ROB_TYPE:
@@ -26654,7 +27146,7 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
                 continue
             file_id, file_name = result
             wb_bytes, source_revision = _weekly_download_snapshot(svc, file_id)
-            wb = openpyxl.load_workbook(io.BytesIO(wb_bytes), data_only=False)
+            wb = openpyxl.load_workbook(io.BytesIO(wb_bytes), data_only=False,keep_vba=file_name.lower().endswith('.xlsm'))
             if wb_type in ('ROB', NEXT_YEAR_ROB_TYPE):
                 avail = [s for s in ROB_SHEETS if s in wb.sheetnames]
                 if wb_type == 'ROB' and created_now:
@@ -26678,8 +27170,12 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
                 else:
                     auto = first_undone_strategy_sheet(wb, avail)
                     sheet = auto or avail[0]
-                strategy_scope_start = current_month
-                strategy_scope_end = current_month + datetime.timedelta(days=364)
+                if strategy_week!='Automatic':
+                    if strategy_week not in avail:raise ValueError('Selected Strategy week is not present in this workbook.')
+                    sheet=strategy_week
+                strategy_context=_strategy_prepare_calendar(wb,sheet,today,df,ly_sr_wb,strategy_calendar_mode,strategy_closed)
+                strategy_scope_start = strategy_context['start']
+                strategy_scope_end = strategy_context['end']
                 date_row_map_debug_all = build_date_row_map(wb, prefer_sheet=sheet)
                 date_row_map_debug = {d: r for d, r in date_row_map_debug_all.items() if strategy_scope_start <= d <= strategy_scope_end}
                 own_debug_all = build_date_row_map(wb, prefer_sheet=sheet, fallback_to_wkone=False)
@@ -26696,8 +27192,13 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
                 st.info(f'Strategy Report: **{file_name}** → **{sheet}** · {date_summary}{bob_summary}')
                 if not own_debug:
                     st.warning(f'{sheet}: date rows could not be mapped on this tab, so daily Strategy values may not populate.')
+                wb._strategy_history_pool=strategy_history_pool
                 changes = build_strategy_change_plan(df, wb, sheet, prev_month_wb=prev_month_sr_wb, ly_wb=ly_sr_wb, scope_start=strategy_scope_start, scope_end=strategy_scope_end)
                 warnings = []
+                if strategy_context.get('history_snapshot_note'):warnings.append(strategy_context['history_snapshot_note'])
+                if strategy_context['seasonal']:warnings.append(f"Seasonal Strategy: {strategy_scope_start:%b %d, %Y} through {strategy_scope_end:%b %d, %Y}; closed winter months skipped.")
+                if strategy_context.get('missing_previous_days'):warnings.append('Some previous-week daily rows are absent; their pickup formulas are left blank rather than treating missing history as zero.')
+                if strategy_context.get('missing_history_days'):warnings.append(f"STLY source has no daily figures for {strategy_context['missing_history_days']} operating-season date(s); those cells remain blank. Missing printed dates are inferred only across existing daily rows.")
                 if rate_df is not None:
                     rate_changes, rate_warnings = build_rates_change_plan(rate_df, wb, sheet, hotel_name=hotel_sel)
                     changes += rate_changes
@@ -26724,7 +27225,11 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
                 if not operational:
                     st.warning(f'Forecast ({current_month:%b %Y}): no daily rooms, ADR, or revenue values matched the destination dates. The workbook was not queued, so an as-of-date-only update cannot be saved.')
                     continue
+            original_strategy_bytes=None
+            if wb_type=='Strategy Report':
+                original_strategy_bytes=wb_bytes;prepared=io.BytesIO();wb.save(prepared);wb_bytes=prepared.getvalue()
             all_plans[wb_type] = {'file_id': file_id, 'file_name': file_name, 'wb_bytes': wb_bytes, 'source_revision': source_revision, 'sheet': sheet, 'changes': changes, 'warnings': warnings}
+            if original_strategy_bytes is not None:all_plans[wb_type]['original_wb_bytes']=original_strategy_bytes
         if 'Forecast' in wb_sels and int(forecast_months_out or 0) > 0:
             base_month = datetime.date.today().replace(day=1)
             for offset in range(1, int(forecast_months_out or 0) + 1):
@@ -26816,7 +27321,7 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
             del st.session_state[ui_key + 'undo_snapshot']
         return (saved, errors)
     ready = drive_csv and wb_sels and bool(hotel_id)
-    source_fingerprint = _weekly_upload_fingerprint({'snapshot_policy':'drive_revision_v1','as_of': datetime.date.today(), 'hotel': hotel_name, 'folder': hotel_id, 'workbooks': wb_sels, 'bob': drive_csv, 'rates': drive_rate_csv, 'lighthouse': drive_lighthouse_xlsx, 'npu': drive_npu_compare_csv, 'forecast_months': forecast_months_out})
+    source_fingerprint = _weekly_upload_fingerprint({'snapshot_policy':'strategy_snapshot_continuity_v3','strategy_calendar':strategy_calendar_mode,'strategy_closed':strategy_closed,'strategy_week':strategy_week,'as_of': datetime.date.today(), 'hotel': hotel_name, 'folder': hotel_id, 'workbooks': wb_sels, 'bob': drive_csv, 'rates': drive_rate_csv, 'lighthouse': drive_lighthouse_xlsx, 'npu': drive_npu_compare_csv, 'forecast_months': forecast_months_out})
     if st.session_state.get(ui_key + 'drive_preview_fingerprint') != source_fingerprint:
         st.session_state.pop(ui_key + 'drive_plans', None)
     if not ready:
@@ -26831,7 +27336,7 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
                 rate_df = parse_rate_csv(drive_rate_csv.getvalue()) if drive_rate_csv else None
                 lighthouse_data = parse_lighthouse_rates_xlsx(drive_lighthouse_xlsx.getvalue()) if drive_lighthouse_xlsx else None
                 npu_compare_df = parse_bob_source(drive_npu_compare_csv) if drive_npu_compare_csv else None
-                st.session_state[ui_key + 'drive_plans'] = build_all_plans(svc, hotel_sel, hotel_id_map.get(hotel_sel, ''), wb_sels, df, rate_df, forecast_months_out, npu_compare_df, lighthouse_data)
+                st.session_state[ui_key + 'drive_plans'] = build_all_plans(svc, hotel_sel, hotel_id_map.get(hotel_sel, ''), wb_sels, df, rate_df, forecast_months_out, npu_compare_df, lighthouse_data, strategy_calendar_mode, strategy_closed, strategy_week)
                 st.session_state[ui_key + 'drive_hotel_sel'] = hotel_sel
                 st.session_state[ui_key + 'drive_preview_fingerprint'] = source_fingerprint
             except Exception as e:
@@ -26869,7 +27374,7 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
             lighthouse_data = parse_lighthouse_rates_xlsx(drive_lighthouse_xlsx.getvalue()) if drive_lighthouse_xlsx else None
             npu_compare_df = parse_bob_source(drive_npu_compare_csv) if drive_npu_compare_csv else None
             with st.spinner('Updating workbooks in Google Drive...'):
-                all_plans = build_all_plans(svc, hotel_sel, hotel_id_map.get(hotel_sel, ''), wb_sels, df, rate_df, forecast_months_out, npu_compare_df, lighthouse_data)
+                all_plans = build_all_plans(svc, hotel_sel, hotel_id_map.get(hotel_sel, ''), wb_sels, df, rate_df, forecast_months_out, npu_compare_df, lighthouse_data, strategy_calendar_mode, strategy_closed, strategy_week)
                 saved, errors = apply_and_upload(svc, all_plans)
             for name in saved:
                 st.success(f'Saved **{name}** to Google Drive.')
@@ -27428,6 +27933,7 @@ def render_ihg_strategy_month_setup(hotel_name, hotel_id):
                     days=max(0, num_rows - 1)
                 )
 
+                wb._strategy_history_pool=_strategy_load_history_pool(svc,hotel_id,hotel_name,target_month,ly_wb)
                 total_written = 0
                 for sheet_name in STRATEGY_SHEETS:
                     if sheet_name not in wb.sheetnames:
@@ -27444,6 +27950,7 @@ def render_ihg_strategy_month_setup(hotel_name, hotel_id):
                         ly_wb=ly_wb,
                         scope_start=scope_start,
                         scope_end=scope_end,
+                        as_of=_strategy_setup_week_asof(prev_wb,target_month,sheet_name),
                     )
                     apply_strategy_changes(wb, sheet_name, changes)
                     total_written += len(
