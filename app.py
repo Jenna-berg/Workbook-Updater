@@ -2606,53 +2606,10 @@ def detect_date_column(ws, wb=None):
     return best_col
 
 
-def detect_comp_set_columns(ws, col_map):
-    """Find the comp set chart's TY (far-left) and LY (far-right) columns.
-    The chart sits between Restrictions and TY TRANS REV.
-    LY col  = last non-empty text header to the LEFT of TY TRANS REV.
-    TY col  = first non-empty text header to the RIGHT of Restrictions.
-    Scans rows 2-6 for headers (tolerates slight layout shifts).
-    Returns (ty_col, ly_col) or (None, None) if not found.
-    """
-    trans_rev_col = col_map.get("trans_rev_ty")
-    if not trans_rev_col:
-        return None, None
+def detect_comp_set_columns(ws,col_map):
+    layout=_strategy_rate_layout(ws,col_map)
+    return layout['own'],layout['ly']
 
-    restrict_col = find_restrictions_col(ws, upto_col=trans_rev_col - 1)
-
-    left_bound  = (restrict_col + 1) if restrict_col else max(1, trans_rev_col - 30)
-    right_bound = trans_rev_col - 1
-
-    def _has_text_header(c):
-        for scan_r in range(2, 7):
-            v = str(ws.cell(scan_r, c).value or "").strip()
-            if v and not v.replace(".", "").isdigit():
-                return True
-        return False
-
-    # LY col: scan left from just before TY TRANS REV
-    ly_col = None
-    for c in range(right_bound, left_bound - 1, -1):
-        if _has_text_header(c):
-            ly_col = c
-            break
-
-    # TY col: scan right from just after Restrictions
-    ty_col = None
-    for c in range(left_bound, right_bound + 1):
-        if _has_text_header(c):
-            ty_col = c
-            break
-
-    title=_strategy_norm(_strategy_resolve_header_value(ws,1,1))
-    if 'HARBOR' in title and 'PROVINCETOWN' in title:
-        own=[c for c in range(left_bound,right_bound+1) if _strategy_norm(_strategy_header_text(ws,c)) in ('HARBORHOTEL','HARBORHOTELRATE')]
-        if len(own)==1:ty_col=own[0]
-
-    if ty_col == ly_col:
-        return None, None  # same column — chart not found
-
-    return ty_col, ly_col
 
 
 def get_ly_sr_data(service, hotel_id, hotel_name, current_month, sheet_name):
@@ -2894,6 +2851,88 @@ def _strategy_remove_empty_broken_compset_column(wb,ws):
                 ws.conditional_formatting.add(' '.join(regions),rule)
 
 
+def _strategy_calendar_formula(value,origin,destination,*,date=None,prev_maps=None,
+                               first=5,old_end=None,new_end=None,old_total=None,new_total=None,
+                               footer=False,missing_previous=None,issues=None,data_shift=None):
+    """Move calendar formulas without translating fixed headers or other tabs.
+
+    Daily references on earlier week tabs are resolved by date before any
+    local translation. Footer range boundaries follow the new calendar rather
+    than moving the top of SUM(D5:D369) above row 1 when winter rows disappear.
+    """
+    if not is_formula(value):return value
+    from openpyxl.formula import Tokenizer
+    from openpyxl.formula.translate import TranslatorError
+    from openpyxl.formula.tokenizer import TokenizerError
+    source_row=openpyxl.utils.cell.coordinate_from_string(origin)[1]
+    target_row=openpyxl.utils.cell.coordinate_from_string(destination)[1]
+    delta=target_row-source_row
+    calendar_delta=delta if data_shift is None else data_shift
+    previous=prev_maps or {};unresolved=False
+    cell_pattern=re.compile(r'(\$?[A-Z]{1,3})(\$?)([1-9]\d*)$')
+    try:
+        pieces=[]
+        for token in Tokenizer(value).items:
+            text=token.value
+            if token.type=='OPERAND' and token.subtype=='RANGE':
+                if '!' in text:
+                    sheet,reference=text.rsplit('!',1)
+                    sheet_name=sheet.strip("'").replace("''", "'")
+                else:sheet=sheet_name=None;reference=text
+                endpoints=reference.split(':')
+                matches=[cell_pattern.fullmatch(part) for part in endpoints]
+                if len(matches) in (1,2) and all(matches):
+                    if footer and sheet is None and len(matches)==2 and all(first<=int(m.group(3))<=old_end for m in matches):
+                        low=int(matches[0].group(3))+calendar_delta;high=int(matches[1].group(3))+calendar_delta
+                        if max(low,high)<first or min(low,high)>new_end:raise TranslatorError('Range is outside the retained operating calendar')
+                        mapped=[]
+                        for match,moved_row in zip(matches,(low,high)):
+                            col,absolute,original_row=match.groups()
+                            if int(original_row)==first:moved_row=first
+                            elif int(original_row)==old_end:moved_row=new_end
+                            mapped.append(col+absolute+str(max(first,min(new_end,moved_row))))
+                        pieces.append(':'.join(mapped));continue
+                    mapped=[]
+                    for match in matches:
+                        col,absolute,row_text=match.groups();row=int(row_text)
+                        if sheet is not None:
+                            # Weekly daily links must never first be shifted
+                            # into negative rows; look up their source date.
+                            if not footer and sheet_name in previous and row>=first and not absolute:
+                                lookup_date=date+datetime.timedelta(days=row-source_row)
+                                mapped_row=previous[sheet_name].get(lookup_date)
+                                if mapped_row is None:
+                                    if missing_previous is not None:missing_previous.add(lookup_date)
+                                    unresolved=True;break
+                                row=mapped_row
+                            # Other-sheet headers, pinned references and
+                            # footer links retain their existing coordinates.
+                        elif footer:
+                            if row==old_total:row=new_total
+                            elif row==old_end:row=new_end
+                            elif row<=first:pass
+                            elif first<row<old_total:
+                                row+=calendar_delta
+                                if row<first or row>new_end:raise TranslatorError('Reference is outside the retained operating calendar')
+                            elif not absolute:row+=delta
+                        elif row<first or absolute:pass
+                        else:
+                            row+=delta
+                            if row<first:raise TranslatorError('Daily reference is outside the retained operating calendar')
+                        if row<1 or row>1048576:raise TranslatorError('Reference leaves the Excel row range')
+                        mapped.append(col+absolute+str(row))
+                    if unresolved:break
+                    text=(sheet+'!' if sheet is not None else '')+':'.join(mapped)
+                # Structured references, names, full-column ranges and quoted
+                # text are not guessed at or rewritten by a regex.
+            pieces.append(text)
+        if unresolved:return None
+        return '='+''.join(pieces)
+    except (TranslatorError,TokenizerError,ValueError,TypeError,IndexError) as exc:
+        if issues is not None:issues.append({'origin':origin,'cell':destination,'formula':value,'reason':str(exc)})
+        return None
+
+
 def _strategy_prepare_calendar(wb,sheet_name,as_of=None,df=None,history=None,mode='auto',closed=False):
     """Rebase the selected week, keeping source data by date and never inventing history."""
     as_of=as_of or datetime.date.today();ws=wb[sheet_name]
@@ -2914,6 +2953,7 @@ def _strategy_prepare_calendar(wb,sheet_name,as_of=None,df=None,history=None,mod
     count=(end-start).days+1;old_anchor,anchor_row=_strategy_source_anchor(wb,ws,True)
     if old_anchor is None:raise ValueError('Cannot identify the seasonal Strategy starting date.')
     old_map=_build_strategy_real_date_row_map(wb,sheet_name,anchor_override=(old_anchor,anchor_row))
+    calendar_shift=(old_anchor-datetime.timedelta(days=anchor_row-first)-start).days
     prev_maps={}
     for sn in STRATEGY_SHEETS:
         if sn not in wb.sheetnames or sn==sheet_name:continue
@@ -2932,7 +2972,7 @@ def _strategy_prepare_calendar(wb,sheet_name,as_of=None,df=None,history=None,mod
     delta=count-(last-first+1)
     if delta>0:ws.insert_rows(total,delta)
     elif delta<0:ws.delete_rows(first+count,-delta)
-    new_total=first+count;missing_previous=set()
+    new_total=first+count;missing_previous=set();formula_issues=[]
     for i in range(count):
         row=first+i;date=start+datetime.timedelta(days=i);source_row=old_map.get(date)
         template_row=source_row if source_row and source_row<=last else templates.get(date.weekday(),first)
@@ -2942,19 +2982,12 @@ def _strategy_prepare_calendar(wb,sheet_name,as_of=None,df=None,history=None,mod
             if isinstance(ws.cell(row,col),openpyxl.cell.cell.MergedCell):continue
             sample=template[col-1];target=ws.cell(row,col);target._style=copy(sample._style)
             value=(original[col-1].value if original and (source_row<=last or not is_formula(original[col-1].value)) else sample.value if is_formula(sample.value) else None)
+            if col in (1,2,3):
+                target.value=None;continue  # Explicit daily dates are set below.
             if is_formula(value):
                 origin=original[col-1].coordinate if original and source_row<=last else sample.coordinate
-                value=Translator(value,origin=origin).translate_formula(target.coordinate)
-                unresolved=[False]
-                def previous_ref(match):
-                    sn=match.group(1) or match.group(2);c=match.group(3)
-                    if sn not in prev_maps:return match.group(0)
-                    match_row=prev_maps[sn].get(date)
-                    if match_row is None:missing_previous.add(date);unresolved[0]=True;return '0'
-                    return "'"+sn.replace("'","''")+"'!"+c+str(match_row)
-                # Only daily previous-week input links are re-aligned; headers/capacity stay fixed.
-                value=re.sub(r"(?:'([^']+)'|([A-Za-z0-9_]+))!(\$?[A-Z]+)(\d+)",lambda m:previous_ref(m) if int(m.group(4))>=5 and '$' not in m.group(4) else m.group(0),value)
-                if unresolved[0]:value=None
+                value=_strategy_calendar_formula(value,origin,target.coordinate,date=date,prev_maps=prev_maps,
+                    first=first,missing_previous=missing_previous,issues=formula_issues)
             target.value=value
         ws.cell(row,1).value=strategy_comparable_dow_date(date)
         ws.cell(row,2).value=DOW_ABBREVS[date.weekday()]
@@ -2964,7 +2997,9 @@ def _strategy_prepare_calendar(wb,sheet_name,as_of=None,df=None,history=None,mod
     for c,sample in enumerate(total_cells,1):
         target=ws.cell(new_total,c)
         if isinstance(target,openpyxl.cell.cell.MergedCell):continue
-        target._style=copy(sample._style);target.value=(Translator(sample.value,origin=sample.coordinate).translate_formula(target.coordinate) if is_formula(sample.value) else sample.value)
+        target._style=copy(sample._style)
+        target.value=_strategy_calendar_formula(sample.value,sample.coordinate,target.coordinate,first=first,
+            old_end=last,new_end=new_total-1,old_total=total,new_total=new_total,footer=True,issues=formula_issues,data_shift=calendar_shift)
     for cf in list(ws.conditional_formatting):
         adjusted=[];changed=False
         for region in cf.sqref.ranges:
@@ -3006,7 +3041,7 @@ def _strategy_prepare_calendar(wb,sheet_name,as_of=None,df=None,history=None,mod
         if not any(isinstance(ws.cell(r,c).value,(int,float)) for c in input_cols):continue
         for c in input_cols|rate_cols:
             if not is_formula(ws.cell(r,c).value):ws.cell(r,c).value=None
-    info={'seasonal':True,'start':start,'end':end,'changed':True,'missing_previous_days':len(missing_previous)}
+    info={'seasonal':True,'start':start,'end':end,'changed':True,'missing_previous_days':len(missing_previous),'formula_issues':formula_issues}
     context[sheet_name]=info;wb._strategy_calendar_context=context
     for region in footer_merges:
         region.shift(row_shift=new_total-total);ws.merge_cells(str(region))
@@ -3803,12 +3838,14 @@ def build_strategy_change_plan(df, wb, sheet_name, prev_month_wb=None, ly_wb=Non
     # Select the weekly snapshot chronologically, then match its daily rows.
     history_pool=getattr(wb,'_strategy_history_pool',None) or [('historical',ly_wb)]
     selection,history_note=_strategy_select_history_snapshot(wb,sheet_name,history_pool,prev_month_wb,today.replace(day=1),today)
+    context['history_unavailable']=not any(book is not None for _,book in history_pool)
+    if context['history_unavailable']:history_note='No prior-year Strategy report is available; STLY is left blank and current-year uploads can still be processed.'
     context['history_snapshot_note']=history_note;context['history_checked']=True
     _strategy_save_history_record(wb,sheet_name,selection,today)
     ly_data={}
     if selection:
         ly_data=_extract_ly_data_from_wb(selection['wb'],sheet_name,ty_wb=wb,target_year=scope_start.year,source_sheet_name=selection['sheet'])
-    if context['seasonal']:context['missing_history_days']=sum(1 for d in date_row_map if scope_start<=d<=scope_end and d not in ly_data)
+    if context['seasonal']:context['missing_history_days']=0 if context['history_unavailable'] else sum(1 for d in date_row_map if scope_start<=d<=scope_end and d not in ly_data)
 
     # Ashworth Casino Ballroom TY/current events carry forward week-over-week.
     # Prior-year Casino events are sourced separately from ly_wb above.
@@ -3992,7 +4029,11 @@ def build_strategy_change_plan(df, wb, sheet_name, prev_month_wb=None, ly_wb=Non
                         "new_value": None, "skip_reason": None,
                     })
 
+    changes += _strategy_rate_header_changes(wb,sheet_name,scope_start.year,date_row_map,scope_start,scope_end)
     changes += _strategy_repair_totals(wb[sheet_name])
+    if context.get('formula_issues'):
+        rewritten={(change['row'],change['col']) for change in changes if not change.get('skip_reason') and change.get('new_value') is not None}
+        context['formula_issues']=[issue for issue in context['formula_issues'] if (openpyxl.utils.cell.coordinate_from_string(issue['cell'])[1],column_index_from_string(openpyxl.utils.cell.coordinate_from_string(issue['cell'])[0])) not in rewritten]
     return changes
 
 
@@ -4031,7 +4072,7 @@ def parse_rate_csv(file_bytes: bytes) -> pd.DataFrame:
             (
                 v in {
                     "double", "doublerate", "doubleoccupancy",
-                    "doubleoccupancyrate", "rate", "roomrate",
+                    "doubleoccupancyrate", "single", "singlerate", "singleoccupancy", "singleoccupancyrate", "1guest", "1guestrate", "rate", "roomrate",
                     "bar", "barrate", "baserate", "sellrate",
                     "2guests", "2guestrate",
                     "mlos", "minlos", "minstay", "minimumstay",
@@ -4256,7 +4297,7 @@ def _strategy_rate_name(value):
     for pattern,replacement in ((r'\bHTL\b','HOTEL'),(r'\bHGI\b','HILTON GARDEN INN'),(r'\bHIEXP\b','HOLIDAY INN EXPRESS'),(r'\bBW\b','BEST WESTERN'),(r'\bPTOWN\b','PROVINCETOWN'),(r'\bHARBOUR\b','HARBOR')):
         text=re.sub(pattern,replacement,text)
     text=re.sub(r'\b(?:19|20)\d{2}(?:\.0)?\b',' ',text)
-    text=re.sub(r'\b(?:RATE|RATES|CURRENT|TY)\b',' ',text)
+    text=re.sub(r'\b(?:RATE|RATES|CURRENT|TY|AND|ON|AT|THE)\b',' ',text)
     return text
 
 
@@ -4303,69 +4344,148 @@ def _strategy_unique_rate_match(ws,names):
     return ranked[0][1],ranked[0][2],'matched hotel header'
 
 
-def find_strategy_hotel_rate_restriction_cols(ws, hotel_name):
-    """Find current SNT Rate + Restrictions columns.
+def _strategy_rate_layout(ws,col_map=None,hotel_name=None):
+    """Resolve current/LY hotel rates only inside the rate-shopping block."""
+    col_map=col_map or detect_strategy_columns(ws)
+    right=col_map.get('trans_rev_ty')
+    restriction=_find_restrictions_col(ws) or find_restrictions_col(ws)
+    layout={'own':None,'ly':None,'restriction':restriction,'compact_year_pair':False,'candidates':[]}
+    if not right or not restriction:return layout
+    candidates=[];year_columns=[]
+    for c in range(restriction+1,right):
+        header=_strategy_header_text(ws,c,header_rows=(3,4))
+        norm=_strategy_norm(header)
+        if not header or '#' in header or 'CASINOBALLROOM' in norm:continue
+        if c in (col_map.get('casino_ballroom'),col_map.get('casino_ballroom_ly')):continue
+        candidates.append((c,header))
+        years=[r for r in (3,4) if re.fullmatch(r'(?:19|20)\d{2}(?:\.0)?',str(_strategy_resolve_header_value(ws,r,c) or '').strip())]
+        if years or re.search(r'\b(?:LY|STLY|LAST\s*YEAR|PRIOR\s*YEAR)\b',header,re.I):year_columns.append(c)
+    layout['candidates']=candidates
+    title=_strategy_norm(_strategy_resolve_header_value(ws,1,1))
+    casino=col_map.get('casino_ballroom') and col_map.get('casino_ballroom_ly')
+    # Ashworth's revised display contains two year-labelled hotel-rate columns
+    # after Casino Ballroom. KS is a stale room-type heading, not the target
+    # for the separate room-type pricing table far to the right.
+    if casino and len(candidates)==2 and candidates[1][0]==candidates[0][0]+1 and year_columns:
+        layout.update(own=candidates[0][0],ly=candidates[1][0],compact_year_pair=True)
+        return layout
+    if 'ASHWORTH' in title and casino:
+        # Historical Ashworth reports show room-type rates here. The
+        # corrected comparison uses the base KS rate, never premium ASH.
+        own=[c for c,h in candidates if _strategy_norm(h)=='KS']
+        if len(own)==1:layout['own']=own[0]
+    if layout['own'] is None:
+        name=hotel_name or str(_strategy_resolve_header_value(ws,1,1) or '')
+        display_title=str(_strategy_resolve_header_value(ws,1,1) or '')
+        aliases=_strategy_hotel_aliases(name)|{str(name),display_title}
+        for value in (str(name),display_title):aliases.add(re.split(r'\s+[-–—|]\s+|,|\s*\(',value,maxsplit=1)[0].strip())
+        scores=[]
+        for c,header in candidates:
+            if c in year_columns:continue
+            score=max((_strategy_rate_name_score(alias,header) for alias in aliases),default=0)
+            if score>=70:scores.append((score,c))
+        scores.sort(reverse=True)
+        if scores and (len(scores)==1 or scores[0][0]-scores[1][0]>=6):layout['own']=scores[0][1]
+        if layout['own'] is None:
+            generic={'HOTELRATE','OWNRATE','OURRATE','BARRATE','CURRENTRATE','OURHOTEL','SELECTEDHOTEL'}
+            own=[c for c,h in candidates if c not in year_columns and _strategy_norm(h) in generic]
+            if len(own)==1:layout['own']=own[0]
+    if layout['own']:
+        own_header=next(h for c,h in candidates if c==layout['own'])
+        ranked=sorted([(_strategy_rate_name_score(own_header,h),c) for c,h in candidates if c in year_columns and c!=layout['own']],reverse=True)
+        strong=[item for item in ranked if item[0]>=70]
+        if strong and (len(strong)==1 or strong[0][0]-strong[1][0]>=6):layout['ly']=strong[0][1]
+        elif len(year_columns)==1:layout['ly']=year_columns[0]
+    return layout
 
-    Real Strategy layout rule:
-      Restrictions -> current hotel's own rate -> competitor rate columns ->
-      prior-year/current comparison columns.
 
-    Confirmed:
-      Plymouth WKONE   Y -> Z
-      Plymouth WKTHREE Z -> AA
-      Middletown       X -> Y
-      Crowne Pointe    Z -> AA
+def _strategy_format_compact_rate_pair(ws,layout,date_row_map,scope_start,scope_end):
+    """Match the supplied Ashworth two-year rate display, scoped to its pair."""
+    if 'ASHWORTH' not in _strategy_norm(_strategy_resolve_header_value(ws,1,1)):return
+    from openpyxl.styles import Font,PatternFill,Border,Side,Alignment,Color
+    first,last,total=_strategy_grid_bounds(ws)
+    active=[row for date,row in date_row_map.items() if scope_start<=date<=scope_end]
+    end=min(last,max(active) if active else last,first+364)
+    thin=Side(style='thin',color='FF000000')
+    header_font=Font(name='Arial',sz=9,b=True,color='FFFFFFFF')
+    input_font=Font(name='Arial',sz=9,b=True,color='FF0000FF')
+    blank_font=Font(name='Arial',color=Color(theme=1))
+    def fill(color):return PatternFill(patternType='solid',fgColor=color,bgColor=color)
+    for col in (layout['own'],layout['ly']):
+        cell=ws.cell(3,col);cell.font=copy(header_font);cell.fill=fill('FFE91D63')
+        cell.border=Border(right=thin,top=thin);cell.alignment=Alignment(horizontal='center',vertical='bottom',wrapText=True)
+        cell=ws.cell(4,col);cell.font=copy(blank_font);cell.fill=fill('FFFFFFFF')
+        cell.border=Border(right=thin,bottom=thin);cell.alignment=Alignment(vertical='bottom')
+        for row in range(first,total+1):
+            cell=ws.cell(row,col);cell.fill=fill('FFFDDCE8' if (row-first)%2==0 else 'FFFFFFFF')
+            cell.border=Border();cell.font=copy(input_font if row<=end else blank_font)
+            cell.alignment=Alignment(horizontal='center' if row<=end else None,vertical='bottom')
+        for row in range(total+1,ws.max_row+1):
+            cell=ws.cell(row,col)
+            if cell.value is not None:continue
+            cell.font=(Font(name='Arial',sz=9,color='FFFF0000') if col==layout['own'] else Font(name='Arial',sz=9,color=Color(theme=1)))
+            cell.fill=PatternFill();cell.border=Border();cell.alignment=Alignment(horizontal='center')
+    # The corrected copy includes a final-date rate rule with its reference
+    # aligned to that same row; copy the existing rule's appearance/threshold.
+    address=f'{get_column_letter(layout["own"])}{last}'
+    existing=[];template=None
+    for cf in ws.conditional_formatting:
+        for rule in ws.conditional_formatting[cf]:
+            existing.append(rule)
+            if rule.type!='cellIs' or rule.operator!='lessThan' or len(rule.formula or [])!=1:continue
+            if not any(region.min_col<=layout['own']<=region.max_col for region in cf.sqref.ranges):continue
+            match=re.fullmatch(r'(\$?[A-Z]+)\$?\d+',rule.formula[0])
+            if match and rule.dxf is not None:template=(rule,match.group(1)+str(last))
+    if template:
+        rule,formula=template
+        already=any(str(cf.sqref)==address and any(r.type=='cellIs' and r.operator=='lessThan' and r.formula==[formula] for r in ws.conditional_formatting[cf]) for cf in ws.conditional_formatting)
+        if not already:
+            for old in existing:old.priority+=1
+            new=copy(rule);new.formula=[formula];new.priority=1
+            ws.conditional_formatting.add(address,new)
 
-    Later week tabs often mirror WKONE headers through formulas, so using
-    literal hotel-name text alone is unreliable. The own-rate column is the
-    cell immediately to the right of Restrictions.
 
-    Ashworth remains a special layout: its own rate is the explicit ASH column.
-    """
-    header_max_row = min(4, ws.max_row)
+def _strategy_rate_header_changes(wb,sheet_name,tracked_year,date_row_map,scope_start,scope_end):
+    ws=wb[sheet_name];cols=detect_strategy_columns(ws);layout=_strategy_rate_layout(ws,cols)
+    changes=[]
+    def add(row,col,value,label):
+        if col and ws.cell(row,col).value!=value:changes.append({'date':None,'row':row,'col':col,'label':label,'new_value':value,'skip_reason':None})
+    for field,year in (('casino_ballroom',tracked_year),('casino_ballroom_ly',tracked_year-1)):
+        col=cols.get(field)
+        if col:
+            row=next((r for r in (4,3) if re.fullmatch(r'(?:19|20)\d{2}(?:\.0)?',str(_strategy_resolve_header_value(ws,r,col) or '').strip())),None)
+            if row:add(row,col,year,'Casino Ballroom year label')
+    if layout['compact_year_pair']:
+        _strategy_format_compact_rate_pair(ws,layout,date_row_map,scope_start,scope_end)
+        add(3,layout['own'],tracked_year,'Hotel rate — current-year header')
+        add(3,layout['ly'],tracked_year-1,'Hotel rate — last-year header')
+        # Repair the specific prior writer spill without touching other room-
+        # type prices. Only the obsolete ASH column in this compact layout is
+        # eligible, and only when the intended own-rate cell is blank/equal.
+        right=cols.get('trans_rev_ty') or ws.max_column
+        legacy=[c for c in range(right+1,ws.max_column+1) if _strategy_norm(_strategy_header_text(ws,c,header_rows=(3,4)))=='ASH']
+        if len(legacy)==1 and 'ASHWORTH' in _strategy_norm(_strategy_resolve_header_value(ws,1,1)):
+            old_col=legacy[0]
+            legacy_heading=_strategy_norm(_strategy_header_text(ws,layout['own'],header_rows=(3,4)))=='KS'
+            for date,row in date_row_map.items():
+                if not scope_start<=date<=scope_end:continue
+                value=ws.cell(row,old_col).value;current=ws.cell(row,layout['own']).value
+                if value is not None and not is_formula(value) and (legacy_heading or current is None or current==value):
+                    add(row,layout['own'],value,'Hotel rate — recover misplaced input')
+                    add(row,old_col,None,'Clear misplaced hotel rate from room-type pricing')
+    elif layout['ly']:
+        col=layout['ly']
+        row=next((r for r in (4,3) if re.fullmatch(r'(?:19|20)\d{2}(?:\.0)?',str(_strategy_resolve_header_value(ws,r,col) or '').strip())),None)
+        if row:add(row,col,tracked_year-1,'Hotel rate — last-year header')
+    return changes
 
-    # Ashworth/Hampton special layout.
-    sheet_title = _strategy_norm(
-        _strategy_resolve_header_value(ws, 1, 1)
-    )
-    requested = _strategy_norm(hotel_name)
-    is_ashworth = (
-        "ASHWORTH" in sheet_title
-        or "ASHWORTH" in requested
-        or "HAMPTON" in requested
-    )
-    if is_ashworth:
-        rate_col = None
-        for c in range(1, ws.max_column + 1):
-            if _strategy_norm(_strategy_header_text(ws, c)) == "ASH":
-                rate_col = c
-                break
 
-        restric_col = _find_restrictions_col(ws)
-        if rate_col:
-            return rate_col, restric_col, (
-                f"Matched Ashworth Strategy rate to ASH column "
-                f"(rate col {rate_col}, restrictions col {restric_col})"
-            )
+def find_strategy_hotel_rate_restriction_cols(ws,hotel_name):
+    layout=_strategy_rate_layout(ws,hotel_name=hotel_name)
+    own=layout['own'];restriction=layout['restriction']
+    if own:return own,restriction,f"SNT rate → {get_column_letter(own)}; restrictions → {get_column_letter(restriction)}."
+    return None,restriction,f"SNT rate not mapped for {hotel_name}: no unique current-hotel rate header inside the rate-shopping table."
 
-    restric_col = _find_restrictions_col(ws)
-    if not restric_col:
-        restric_col = find_restrictions_col(ws)
-
-    if not restric_col:
-        return None, None, (
-            f"Could not locate Restrictions for '{hotel_name}'."
-        )
-
-    aliases=_strategy_hotel_aliases(hotel_name)|{str(hotel_name or ''),str(_strategy_resolve_header_value(ws,1,1) or '')}
-    rate_col,header,reason=_strategy_unique_rate_match(ws,aliases)
-    if rate_col:return rate_col,restric_col,f"SNT rate → {get_column_letter(rate_col)} ({header}); restrictions → {get_column_letter(restric_col)}."
-    # A generic own-rate label is also unambiguous. Never overwrite another
-    # named competitor merely because it is the first column after Restrictions.
-    generic={'HOTELRATE','OWNRATE','OURRATE','BARRATE','CURRENTRATE','OURHOTEL','SELECTEDHOTEL'}
-    matches=[(c,h) for c,h in _strategy_rate_band(ws) if _strategy_norm(h) in generic]
-    if len(matches)==1:return matches[0][0],restric_col,f"SNT own-rate header matched in {get_column_letter(matches[0][0])}; restrictions in {get_column_letter(restric_col)}."
-    return None,restric_col,f"SNT rate not mapped for {hotel_name}: {reason}. Existing named competitors were preserved."
 
 
 def parse_lighthouse_rates_xlsx(file_bytes):
@@ -4525,19 +4645,12 @@ def _validated_lighthouse_matches(ws, lighthouse_data, hotel_name):
     matched = {}
     ignored = []
 
-    selected_aliases = _strategy_hotel_aliases(hotel_name)
-
+    own_col=_strategy_rate_layout(ws,hotel_name=hotel_name)['own']
     for lh_hotel in lighthouse_data.get("hotels", []):
-        lh_norm = _strategy_norm(lh_hotel)
-
-        # Own rate always comes from SNT Rates & Restrictions, never the
-        # Booking.com/Lighthouse file.
-        if any(
-            alias == lh_norm or alias in lh_norm or lh_norm in alias
-            for alias in selected_aliases
-        ):
-            ignored.append(lh_hotel)
-            continue
+        lh_norm=_strategy_norm(lh_hotel)
+        matched_col,_=find_strategy_compset_rate_col(ws,lh_hotel)
+        if own_col and matched_col==own_col:
+            ignored.append(lh_hotel);continue
 
         target_fragment = None
 
@@ -4570,7 +4683,7 @@ def build_lighthouse_compset_change_plan(lighthouse_data, wb, sheet_name, hotel_
     if not date_row_map:
         return [], ["Lighthouse: no Strategy Report date rows could be mapped."]
 
-    selected_aliases = _strategy_hotel_aliases(hotel_name)
+    own_col=_strategy_rate_layout(ws,hotel_name=hotel_name)['own']
     changes = []
     warnings = []
 
@@ -4587,17 +4700,8 @@ def build_lighthouse_compset_change_plan(lighthouse_data, wb, sheet_name, hotel_
         ignored = []
 
         for lh_hotel in lighthouse_data.get("hotels", []):
-            lh_norm = _strategy_norm(lh_hotel)
-            if any(
-                alias == lh_norm or alias in lh_norm or lh_norm in alias
-                for alias in selected_aliases
-            ):
-                # Selected hotel's own rate belongs to SNT, never Lighthouse.
-                continue
-
-            rate_col, strategy_label = find_strategy_compset_rate_col(
-                ws, lh_hotel
-            )
+            rate_col,strategy_label=find_strategy_compset_rate_col(ws,lh_hotel)
+            if own_col and rate_col==own_col:continue
             if not rate_col:
                 ignored.append(lh_hotel)
                 continue
@@ -4770,6 +4874,11 @@ def _snt_rate_and_mlos_from_row(row):
                     if v is not None:
                         mlos = v
 
+    if rate is None:
+        for col in row.index:
+            if norm_header(col) in ('single','singlerate','singleoccupancy','singleoccupancyrate','1guest','1guestrate'):
+                value=_snt_rate_numeric(row.get(col))
+                if value is not None:rate=value;break
     return rate, mlos
 
 
@@ -27383,6 +27492,7 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
                 if strategy_context.get('history_snapshot_note'):warnings.append(strategy_context['history_snapshot_note'])
                 if strategy_context['seasonal']:warnings.append(f"Seasonal Strategy: {strategy_scope_start:%b %d, %Y} through {strategy_scope_end:%b %d, %Y}; closed winter months skipped.")
                 if strategy_context.get('missing_previous_days'):warnings.append('Some previous-week daily rows are absent; their pickup formulas are left blank rather than treating missing history as zero.')
+                if strategy_context.get('formula_issues'):warnings.append('Seasonal formula review needed: '+', '.join(item['cell'] for item in strategy_context['formula_issues'][:12])+'. These formulas could not be moved safely and were left blank; other uploaded inputs can still be previewed.')
                 if strategy_context.get('missing_history_days'):warnings.append(f"STLY source has no daily figures for {strategy_context['missing_history_days']} operating-season date(s); those cells remain blank. Missing printed dates are inferred only across existing daily rows.")
                 if rate_df is not None:
                     rate_changes, rate_warnings = build_rates_change_plan(rate_df, wb, sheet, hotel_name=hotel_sel)
@@ -27506,7 +27616,7 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
             del st.session_state[ui_key + 'undo_snapshot']
         return (saved, errors)
     ready=bool(drive_csv and wb_sels and hotel_id)
-    source_fingerprint=_weekly_upload_fingerprint({'snapshot_policy':'strategy_snapshot_continuity_v3','strategy_calendar':strategy_calendar_mode,'strategy_closed':strategy_closed,'strategy_week':strategy_week,'as_of':datetime.date.today(),'hotel':hotel_name,'folder':hotel_id,'workbooks':wb_sels,'bob':drive_csv,'rates':drive_rate_csv,'lighthouse':drive_lighthouse_xlsx,'npu':drive_npu_compare_csv,'forecast_months':forecast_months_out})
+    source_fingerprint=_weekly_upload_fingerprint({'snapshot_policy':'seasonal_formula_rebase_v5','strategy_calendar':strategy_calendar_mode,'strategy_closed':strategy_closed,'strategy_week':strategy_week,'as_of':datetime.date.today(),'hotel':hotel_name,'folder':hotel_id,'workbooks':wb_sels,'bob':drive_csv,'rates':drive_rate_csv,'lighthouse':drive_lighthouse_xlsx,'npu':drive_npu_compare_csv,'forecast_months':forecast_months_out})
     if st.session_state.get(ui_key+'drive_preview_fingerprint')!=source_fingerprint:
         for suffix in ('drive_plans','drive_preview_missing','drive_preparation_notices'):st.session_state.pop(ui_key+suffix,None)
     plans=st.session_state.get(ui_key+'drive_plans',{})
