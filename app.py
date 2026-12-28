@@ -26942,11 +26942,7 @@ def _render_snt_setup_and_repairs(hotels,discovered_hotels=None):
         if next_year_rob_enabled():render_portfolio_next_year_rob_month_setup([(n,by_name[n]) for n in names],'snt')
         else:st.info('Next-year ROB setup is not enabled.')
     else:
-        name=st.selectbox('Hotel',list(by_name),key='snt_maintenance_month_hotel')
-        closed=st.checkbox('Hotel has closed for the season — start Strategy on April 1',key='snt_maintenance_closed_'+str(by_name[name]))
-        label=st.selectbox('Strategy operating calendar',['Automatic','April–November seasonal','Year-round'],key='snt_maintenance_calendar_'+str(by_name[name]),disabled=closed)
-        mode={'Automatic':'auto','April–November seasonal':'seasonal','Year-round':'year_round'}[label]
-        _render_snt_month_setup(name,by_name[name],strategy_calendar_mode=mode,strategy_closed=closed)
+        _render_snt_month_setup(hotels)
     if st.button('Refresh Drive folders',key='snt_maintenance_refresh'):
         get_hotels_from_drive.clear();_all_visible_folders.clear();st.rerun()
 
@@ -27161,142 +27157,114 @@ def render_hilton_update(hotels):
 
 
 
-def _render_snt_month_setup(hotel_name,hotel_id,strategy_calendar_mode='auto',strategy_closed=False):
-    ui_key='weekly_snt_'+hashlib.sha256((hotel_name+'|'+str(hotel_id or '')).encode()).hexdigest()[:16]+'_'
-    hotel_sel=hotel_name;hotel_id_map={hotel_name:hotel_id}
-    with st.container(border=True):
-        today = datetime.date.today()
-        cur_month_dt = today.replace(day=1)
-        prev_month_dt = (cur_month_dt - datetime.timedelta(days=1)).replace(day=1)
-        next_month_dt = (cur_month_dt + datetime.timedelta(days=32)).replace(day=1)
-        month_options = {prev_month_dt.strftime('%B %Y'): prev_month_dt, cur_month_dt.strftime('%B %Y'): cur_month_dt, next_month_dt.strftime('%B %Y'): next_month_dt}
-        month_labels = list(month_options.keys())
-        default_dt = next_month_dt if today.day >= 22 else cur_month_dt
-        sel_month_label = st.selectbox('Month to set up', month_labels, index=month_labels.index(default_dt.strftime('%B %Y')), key=ui_key + 'setup_month_sel')
-        setup_month_dt = month_options[sel_month_label]
-        month_kw = setup_month_dt.strftime('%b%Y').upper()
-        rob_col, sr_col = st.columns(2)
-        with rob_col:
-            st.markdown('**ROB**')
-            if st.button('Set Up New ROB', key=ui_key + 'btn_setup_rob', type='primary', use_container_width=True):
-                try:
-                    svc = get_drive_service()
-                    hotel_id_nm = hotel_id_map.get(hotel_sel, '')
-                    progress = st.progress(0, text=f'{hotel_sel}: starting ROB setup...')
+def _snt_setup_strategy_month(service,hotel_name,hotel_id,report_month,closed=False):
+    """Prepare one monthly Strategy using the established shared builders."""
+    existing,error=_resolve_drive_workbook_session_cached(service,hotel_id,hotel_name,'Strategy Report',report_month,force_refresh=True)
+    fresh=not existing
+    if fresh:
+        created,error=setup_new_sr_month(service,hotel_id,hotel_name,report_month)
+        if not created or error:raise ValueError(error or 'Could not create the monthly Strategy workbook.')
+        existing,error=_resolve_drive_workbook_session_cached(service,hotel_id,hotel_name,'Strategy Report',report_month,force_refresh=True)
+    if error or not existing:raise ValueError(error or 'Could not locate the monthly Strategy workbook.')
+    file_id,file_name=existing
+    raw,revision=_weekly_download_snapshot(service,file_id)
+    wb=openpyxl.load_workbook(io.BytesIO(raw),data_only=False,keep_vba=file_name.lower().endswith('.xlsm'))
+    previous_month=(report_month-datetime.timedelta(days=1)).replace(day=1)
+    historical_month=report_month.replace(year=report_month.year-1)
+    previous=_load_wb_from_drive(service,hotel_id,hotel_name,'Strategy Report',previous_month,data_only=False)
+    historical=_load_wb_from_drive(service,hotel_id,hotel_name,'Strategy Report',historical_month)
+    if fresh:clear_tab_colors(wb,STRATEGY_SHEETS)
+    restructure_sr_dates(wb,report_month)
+    first=next((wb[sn] for sn in STRATEGY_SHEETS if sn in wb.sheetnames),None)
+    if first is None:raise ValueError('No Strategy week tabs were found.')
+    end=report_month+datetime.timedelta(days=max(0,_count_sheet_data_rows(first)-1))
+    wb._strategy_history_pool=_strategy_load_history_pool(service,hotel_id,hotel_name,report_month,historical)
+    written=0;notices=[]
+    if previous is None:notices.append('Previous-month Strategy not found; Last Week OTB stays blank.')
+    if not wb._strategy_history_pool:notices.append('Historical Strategy snapshots not found; STLY stays blank.')
+    for sheet_name in STRATEGY_SHEETS:
+        if sheet_name not in wb.sheetnames:continue
+        asof=_strategy_setup_week_asof(previous,report_month,sheet_name)
+        _strategy_prepare_calendar(wb,sheet_name,asof,history=historical,mode='auto',closed=closed)
+        changes=build_strategy_change_plan(None,wb,sheet_name,prev_month_wb=previous,ly_wb=historical,
+            scope_start=report_month,scope_end=end,as_of=asof)
+        apply_strategy_changes(wb,sheet_name,changes)
+        written+=sum(not change.get('skip_reason') for change in changes)
+    strip_tables(wb);out=io.BytesIO();wb.save(out)
+    _weekly_assert_unchanged(service,{'file_id':file_id,'source_revision':revision})
+    drive_upload(service,file_id,out.getvalue(),file_name)
+    return {'file_id':file_id,'file_name':file_name,'bytes':raw,'details':f'{written:,} cells prepared across the week tabs. '+' '.join(notices)}
 
-                    def _snt_progress_cb(value, message):
-                        progress.progress(int(round(value * 100)), text=f'{hotel_sel}: {message}')
-                    rob_name, rob_err, rob_file_id, rob_orig_bytes = setup_new_rob_month(svc, hotel_id_nm, hotel_sel, setup_month_dt, progress_callback=_snt_progress_cb, snt_mode=True)
-                    if rob_name:
-                        progress.progress(100, text=f'{hotel_sel}: complete')
-                    if rob_err and (not rob_name):
-                        if 'storageQuotaExceeded' in str(rob_err):
-                            _, master_name = find_rob_master(svc, hotel_id_nm, setup_month_dt.year)
-                            rob_suffix = hotel_sel.upper()
-                            if master_name and 'ROB' in master_name.upper():
-                                after = master_name[master_name.upper().find('ROB') + 3:].strip()
-                                after = after.replace('.xlsx', '').replace('.xlsm', '').replace('.XLSX', '').replace('.XLSM', '').strip()
-                                if after:
-                                    rob_suffix = after
-                            ext = '.xlsm' if master_name and master_name.lower().endswith('.xlsm') else '.xlsx'
-                            suggested_name = f'{month_kw} ROB {rob_suffix}{ext}'
-                            st.warning(f"Auto-copy requires a Shared Drive. Do this in Google Drive first:\n\n1. Right-click **{master_name or 'the ROB master'}** → *Make a copy*\n2. Rename to: **`{suggested_name}`**\n3. Move into the **{month_kw}** folder\n\nThen click **Set Up New ROB** again.")
-                        else:
-                            st.error(f'ROB setup error: {rob_err}')
-                    else:
-                        if rob_err:
-                            st.warning(rob_err)
-                        if rob_file_id and rob_orig_bytes is not None:
-                            st.session_state[ui_key + 'setup_undo_rob'] = {'file_id': rob_file_id, 'file_name': rob_name, 'bytes': rob_orig_bytes}
-                        st.success(f"**{rob_name}** ready for {setup_month_dt.strftime('%B %Y')}.")
-                except Exception as e:
-                    st.error(f'ROB setup error: {e}')
-            if ui_key + 'setup_undo_rob' in st.session_state:
-                if st.button('↩ Reset ROB to Original', key=ui_key + 'setup_reset_rob', type='secondary', use_container_width=True):
+
+def _run_snt_monthly_setup(service,hotels,report_month,reports,closed_by_hotel,progress=None):
+    results=[];total=max(1,len(hotels)*len(reports));done=0
+    for hotel_name,hotel_id in hotels:
+        ui_key='weekly_snt_'+hashlib.sha256((hotel_name+'|'+str(hotel_id or '')).encode()).hexdigest()[:16]+'_'
+        for report in reports:
+            row={'Hotel':hotel_name,'Month':report_month.strftime('%b %Y'),'Report':report,'Status':'Not saved','File':'','Details':''}
+            try:
+                if not hotel_id:raise ValueError('No Drive folder is available for this hotel.')
+                if report=='ROB':
+                    def report_progress(value,message):
+                        if progress:progress((done+max(0,min(1,float(value))))/total,hotel_name+': '+message)
+                    name,error,fid,original=setup_new_rob_month(service,hotel_id,hotel_name,report_month,progress_callback=report_progress,snt_mode=True)
+                    if not name or not fid:raise ValueError(error or 'ROB setup did not return a destination workbook.')
+                    row.update({'Status':'Ready','File':name,'Details':error or ''})
+                    if original is not None:st.session_state[ui_key+'setup_undo_rob']={'file_id':fid,'file_name':name,'bytes':original}
+                    else:st.session_state.pop(ui_key+'setup_undo_rob',None)
+                elif report=='Strategy Report':
+                    info=_snt_setup_strategy_month(service,hotel_name,hotel_id,report_month,closed=bool(closed_by_hotel.get(hotel_name,False)))
+                    row.update({'Status':'Ready','File':info['file_name'],'Details':info.get('details','')})
+                    st.session_state[ui_key+'setup_undo_sr']={key:info[key] for key in ('file_id','file_name','bytes')}
+                else:raise ValueError('Unsupported monthly setup report: '+str(report))
+            except Exception as exc:row['Details']=str(exc)
+            results.append(row);done+=1
+            if progress:progress(done/total,hotel_name+' — '+report+': '+row['Status'])
+    return results
+
+
+def _render_snt_month_setup(hotels):
+    by_name=dict(hotels)
+    names=st.multiselect('Hotels to set up',list(by_name),key='snt_maintenance_month_hotels',placeholder='Select one or more hotels')
+    today=datetime.date.today();current=today.replace(day=1)
+    options=[(current-datetime.timedelta(days=1)).replace(day=1),current,(current+datetime.timedelta(days=32)).replace(day=1)]
+    month=st.selectbox('Month to set up',options,index=2 if today.day>=22 else 1,format_func=lambda value:value.strftime('%B %Y'),key='snt_maintenance_setup_month')
+    reports=st.pills('Reports to set up',['ROB','Strategy Report'],selection_mode='multi',default=['ROB','Strategy Report'],key='snt_maintenance_setup_reports') or []
+    closed={}
+    if names and 'Strategy Report' in reports:
+        st.caption('Closed for the season — checked hotels start Strategy tracking on April 1.')
+        cols=st.columns(min(3,len(names)))
+        for i,name in enumerate(names):
+            with cols[i%len(cols)]:closed[name]=st.checkbox(name,key='snt_maintenance_closed_'+str(by_name[name] or hashlib.sha256(name.encode()).hexdigest()[:16]))
+    if st.button('Set up selected hotels',key='snt_maintenance_setup_run',type='primary',use_container_width=True,disabled=not names or not reports):
+        bar=st.progress(0.0)
+        try:
+            rows=_run_snt_monthly_setup(get_drive_service(),[(name,by_name[name]) for name in names],month,reports,closed,
+                progress=lambda value,message:bar.progress(value,text=message))
+            st.session_state['snt_maintenance_setup_results']=rows
+        except Exception as exc:st.error('Monthly setup could not start: '+str(exc))
+        finally:bar.empty()
+    rows=st.session_state.get('snt_maintenance_setup_results',[])
+    if rows:
+        st.markdown('**Last setup results**')
+        st.dataframe(pd.DataFrame(rows),use_container_width=True,hide_index=True)
+        failures=[row for row in rows if row['Status']!='Ready']
+        if failures:st.warning(f'{len(failures)} report(s) were not saved. Other selected reports continued; details are listed above.')
+    recovery=[]
+    for name in names:
+        ui_key='weekly_snt_'+hashlib.sha256((name+'|'+str(by_name[name] or '')).encode()).hexdigest()[:16]+'_'
+        for report,suffix in (('ROB','setup_undo_rob'),('Strategy Report','setup_undo_sr')):
+            info=st.session_state.get(ui_key+suffix)
+            if info:recovery.append((name,report,ui_key+suffix,info))
+    if recovery:
+        with st.popover('Recovery'):
+            st.caption('Restore prior monthly setup: '+', '.join(name+' — '+info['file_name'] for name,report,_,info in recovery))
+            if st.button('Restore prior monthly setup',key='snt_maintenance_setup_restore'):
+                for name,report,key,info in recovery:
                     try:
-                        info = st.session_state[ui_key + 'setup_undo_rob']
-                        with st.spinner('Restoring original ROB workbook...'):
-                            drive_upload(get_drive_service(), info['file_id'], info['bytes'], info['file_name'])
-                        del st.session_state[ui_key + 'setup_undo_rob']
-                        st.success(f"**{info['file_name']}** restored to original state.")
-                    except Exception as e:
-                        st.error(f'Reset error: {e}')
-        with sr_col:
-            st.markdown('**Strategy Report**')
-            if st.button('Set Up New SR', key=ui_key + 'btn_setup_new_wb', type='primary', use_container_width=True):
-                try:
-                    svc = get_drive_service()
-                    hotel_id_nm = hotel_id_map.get(hotel_sel, '')
-                    is_fresh_copy = False
-                    with st.spinner('Step 1 / 3 — locating or creating workbook...'):
-                        existing, find_err = _resolve_drive_workbook_session_cached(svc, hotel_id_nm, hotel_sel, 'Strategy Report', setup_month_dt)
-                        if existing:
-                            st.info(f'Found existing file: **{existing[1]}** — skipping copy.')
-                        else:
-                            is_fresh_copy = True
-                            created_name, create_err = setup_new_sr_month(svc, hotel_id_nm, hotel_sel, setup_month_dt)
-                            if create_err:
-                                master_id, master_name = find_sr_master(svc, hotel_id_nm, setup_month_dt.year)
-                                hotel_suffix = ''
-                                if master_name and 'STRATEGY' in master_name.upper():
-                                    hotel_suffix = master_name[master_name.upper().find('STRATEGY') + len('STRATEGY'):].strip().replace('.xlsx', '').replace('.XLSX', '').strip()
-                                suggested_name = f'{month_kw} STRATEGY {hotel_suffix}.xlsx'.strip()
-                                if 'storageQuotaExceeded' in str(create_err):
-                                    st.warning(f"Auto-copy requires a Shared Drive. Do this in Google Drive first:\n\n1. Right-click **{master_name or 'the SR master'}** → *Make a copy*\n2. Rename to: **`{suggested_name}`**\n3. Move into the **{month_kw}** folder\n\nThen click **Set Up New SR** again.")
-                                else:
-                                    st.error(f'Could not create workbook: {create_err}')
-                                st.stop()
-                    with st.spinner('Step 2 / 3 — loading reference workbooks...'):
-                        prev_month_dt = (setup_month_dt - datetime.timedelta(days=1)).replace(day=1)
-                        ly_month_dt = setup_month_dt.replace(year=setup_month_dt.year - 1)
-                        prev_month_sr_wb = _load_wb_from_drive(svc, hotel_id_nm, hotel_sel, 'Strategy Report', prev_month_dt, data_only=False)
-                        ly_sr_wb = _load_wb_from_drive(svc, hotel_id_nm, hotel_sel, 'Strategy Report', ly_month_dt)
-                    st.info(f"Prev month ({prev_month_dt.strftime('%b %Y')}): {('✓' if prev_month_sr_wb else '✗ not found')}")
-                    st.info(f"Last year  ({ly_month_dt.strftime('%b %Y')}): {('✓' if ly_sr_wb else '✗ not found')}")
-                    with st.spinner('Step 3 / 3 — populating all weeks...'):
-                        result, err = _resolve_drive_workbook_session_cached(svc, hotel_id_nm, hotel_sel, 'Strategy Report', setup_month_dt)
-                        if err:
-                            st.error(f'Cannot open new workbook: {err}')
-                            st.stop()
-                        file_id, file_name = result
-                        wb_bytes = drive_download(svc, file_id)
-                        original_bytes = wb_bytes
-                        wb = openpyxl.load_workbook(io.BytesIO(wb_bytes), data_only=False)
-                        if is_fresh_copy:
-                            clear_tab_colors(wb, STRATEGY_SHEETS)
-                        restructure_sr_dates(wb, setup_month_dt)
-                        first_ws = wb[STRATEGY_SHEETS[0]] if STRATEGY_SHEETS[0] in wb.sheetnames else None
-                        num_rows = _count_sheet_data_rows(first_ws) if first_ws else 365
-                        full_scope_start = setup_month_dt
-                        full_scope_end = setup_month_dt + datetime.timedelta(days=max(0, num_rows - 1))
-                        wb._strategy_history_pool=_strategy_load_history_pool(svc,hotel_id_nm,hotel_sel,setup_month_dt,ly_sr_wb)
-                        total_written = 0
-                        for sheet_name in STRATEGY_SHEETS:
-                            if sheet_name not in wb.sheetnames:
-                                continue
-                            week_asof=_strategy_setup_week_asof(prev_month_sr_wb,setup_month_dt,sheet_name)
-                            _strategy_prepare_calendar(wb,sheet_name,week_asof,history=ly_sr_wb,mode=strategy_calendar_mode,closed=strategy_closed)
-                            changes = build_strategy_change_plan(None, wb, sheet_name, prev_month_wb=prev_month_sr_wb, ly_wb=ly_sr_wb, scope_start=full_scope_start, scope_end=full_scope_end,as_of=week_asof)
-                            apply_strategy_changes(wb, sheet_name, changes)
-                            total_written += len([c for c in changes if not c.get('skip_reason')])
-                        strip_tables(wb)
-                        out = io.BytesIO()
-                        wb.save(out)
-                        drive_upload(svc, file_id, out.getvalue(), file_name)
-                        st.session_state[ui_key + 'setup_undo_sr'] = {'file_id': file_id, 'file_name': file_name, 'bytes': original_bytes}
-                    st.success(f"**{file_name}** is set up for {setup_month_dt.strftime('%B %Y')}. Populated **{total_written}** cells across all weeks.")
-                except Exception as e:
-                    st.error(f'Setup error: {e}')
-            if ui_key + 'setup_undo_sr' in st.session_state:
-                if st.button('↩ Reset SR to Original', key=ui_key + 'setup_reset_sr', type='secondary', use_container_width=True):
-                    try:
-                        info = st.session_state[ui_key + 'setup_undo_sr']
-                        with st.spinner('Restoring original SR workbook...'):
-                            drive_upload(get_drive_service(), info['file_id'], info['bytes'], info['file_name'])
-                        del st.session_state[ui_key + 'setup_undo_sr']
-                        st.success(f"**{info['file_name']}** restored to original state.")
-                    except Exception as e:
-                        st.error(f'Reset error: {e}')
+                        drive_upload(get_drive_service(),info['file_id'],info['bytes'],info['file_name'])
+                        st.session_state.pop(key,None);st.success(name+' — '+report+': restored.')
+                    except Exception as exc:st.error(name+' — '+report+': '+str(exc))
 
 
 
@@ -27327,8 +27295,6 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
                 forecast_months_out=st.number_input('Future forecast months',min_value=0,max_value=12,value=1,step=1,key=ui_key+'drive_fcst_months_out',help='0 updates this month only. Missing monthly workbooks are created as needed.')
             if 'Strategy Report' in wb_sels:
                 strategy_week=st.selectbox('Strategy week',['Automatic']+STRATEGY_SHEETS,key=ui_key+'drive_strategy_week')
-                calendar_label=st.selectbox('Operating calendar',['Automatic','April–November seasonal','Year-round'],key=ui_key+'drive_strategy_calendar',disabled=strategy_closed)
-                strategy_calendar_mode={'Automatic':'auto','April–November seasonal':'seasonal','Year-round':'year_round'}[calendar_label]
 
     build_notices=[]
     def _snt_build_notice(kind,message):
