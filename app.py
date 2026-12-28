@@ -26855,7 +26855,6 @@ def _strategy_save_seasonal_cleanup(service,plan):
 
 
 def render_strategy_seasonal_cleanup(hotels):
-    if not st.checkbox('Show December 2026 seasonal Strategy cleanup',key='strategy_season_cleanup_show'):return
     st.markdown('**December 2026 seasonal Strategy cleanup**')
     st.caption('Targeted cleanup for Provincetown Inn and Surfside: repairs all December week calendars together, preserves recoverable TY inputs by date, rebuilds STLY using snapshot continuity, and repairs formatting/totals. No raw uploads needed for figures already saved in the workbook. Each save creates a separate Drive backup.')
     options={name:fid for name,fid in hotels if ('SURFSIDE' in _strategy_norm(name) or ('PROVINCETOWN' in _strategy_norm(name) and 'INN' in _strategy_norm(name)))}
@@ -26884,236 +26883,456 @@ def render_strategy_seasonal_cleanup(hotels):
         if plan.get('backup_id'):st.markdown(f"[{plan['hotel']} — original workbook backup](https://drive.google.com/file/d/{plan['backup_id']}/view)")
 
 
-def _render_snt_weekly_update(hotels,allowed_wbs,preview_mode=False):
-    if not hotels:st.info('No StayNTouch hotels found.');return
-    render_strategy_seasonal_cleanup(hotels)
-    mode=st.radio('StayNTouch weekly updates',['One hotel','Multiple hotels'],horizontal=True,key='weekly_snt_mode')
-    by_name={name:fid for name,fid in hotels}
-    if mode=='One hotel':
-        name=st.selectbox('Hotel',list(by_name),key='drive_hotel');selected=[(name,by_name[name])]
+def _snt_weekly_preview_rows(jobs):
+    rows=[]
+    for job in jobs:
+        for label,plan in job.get('plans',{}).items():
+            changes=plan['changes']
+            rows.append({'Hotel':job['hotel'],'Report':label,'Drive file':plan['file_name'],
+                         'Week':plan['sheet'],'Status':'Will update',
+                         'Notices':len(plan.get('warnings',[]))})
+        for label in job.get('missing_reports',[]):
+            rows.append({'Hotel':job['hotel'],'Report':label,'Drive file':'','Week':'','Status':'Not prepared','Notices':1})
+    return rows
+
+
+def _snt_prepare_weekly_jobs(jobs):
+    # Every selected hotel participates in the same preview/save cycle.
+    if not jobs or not all(job['ready'] for job in jobs):return [('error','Complete the selected hotels’ required uploads before previewing.')]
+    messages=[]
+    for job in jobs:
+        try:job['prepare']()
+        except Exception as exc:
+            st.session_state.pop(job['ui_key']+'drive_plans',None)
+            messages.append(('error',job['hotel']+': '+str(exc)))
+    return messages
+
+
+def _snt_save_weekly_jobs(service,jobs):
+    if not jobs or not all(job.get('current') and job.get('plans') for job in jobs):
+        return [('error','Preview the current uploads for every selected hotel before saving.')]
+    # Preflight the entire selection before the first write. Per-file guards
+    # in apply_and_upload remain in place for changes occurring during a save.
+    try:
+        for job in jobs:
+            for plan in job['plans'].values():_weekly_assert_unchanged(service,plan)
+    except Exception as exc:
+        for job in jobs:st.session_state.pop(job['ui_key']+'drive_plans',None)
+        return [('error','No files were saved. Rebuild the preview: '+str(exc))]
+    messages=[]
+    for job in jobs:
+        try:
+            saved,errors=job['save']()
+            messages.extend(('success',job['hotel']+': saved '+name) for name in saved)
+            messages.extend(('error',job['hotel']+': '+str(error)) for error in errors)
+        except Exception as exc:messages.append(('error',job['hotel']+': '+str(exc)))
+        finally:st.session_state.pop(job['ui_key']+'drive_plans',None)
+    return messages
+
+
+def _render_snt_setup_and_repairs(hotels,discovered_hotels=None):
+    task=st.selectbox('Setup or repair',['Monthly setup','Next-year ROB setup','December 2026 seasonal cleanup','Strategy historical audit'],key='snt_maintenance_task')
+    by_name=dict(hotels)
+    if task=='December 2026 seasonal cleanup':
+        render_strategy_seasonal_cleanup(hotels)
+    elif task=='Strategy historical audit':
+        render_strategy_historical_audit(discovered_hotels if discovered_hotels is not None else get_hotels_from_drive())
+    elif task=='Next-year ROB setup':
+        names=st.multiselect('Hotels',list(by_name),key='snt_maintenance_next_year_hotels')
+        if next_year_rob_enabled():render_portfolio_next_year_rob_month_setup([(n,by_name[n]) for n in names],'snt')
+        else:st.info('Next-year ROB setup is not enabled.')
     else:
-        names=st.multiselect('StayNTouch hotels to update',list(by_name),key='weekly_snt_hotels')
-        selected=[(name,by_name[name]) for name in names]
-    st.caption('Each hotel has its own Business on the Books, Rates & Restrictions, optional Lighthouse and any required comparison report uploads. Workbook choices and previews are separate for each hotel.')
-    if selected and next_year_rob_enabled():render_portfolio_next_year_rob_month_setup(selected,'snt')
-    preview=apply=False
-    if mode=='Multiple hotels':
-        left,right=st.columns(2)
-        with left:preview=st.button('Preview all ready SNT hotels',disabled=not selected,type='primary',key='weekly_snt_preview_all')
-        with right:apply=st.button('Save all current SNT previews to Drive',disabled=not selected,key='weekly_snt_apply_all')
-    for name,fid in selected:
+        name=st.selectbox('Hotel',list(by_name),key='snt_maintenance_month_hotel')
+        closed=st.checkbox('Hotel has closed for the season — start Strategy on April 1',key='snt_maintenance_closed_'+str(by_name[name]))
+        label=st.selectbox('Strategy operating calendar',['Automatic','April–November seasonal','Year-round'],key='snt_maintenance_calendar_'+str(by_name[name]),disabled=closed)
+        mode={'Automatic':'auto','April–November seasonal':'seasonal','Year-round':'year_round'}[label]
+        _render_snt_month_setup(name,by_name[name],strategy_calendar_mode=mode,strategy_closed=closed)
+    if st.button('Refresh Drive folders',key='snt_maintenance_refresh'):
+        get_hotels_from_drive.clear();_all_visible_folders.clear();st.rerun()
+
+
+def _render_snt_weekly_update(hotels,allowed_wbs,preview_mode=False,discovered_hotels=None):
+    if not hotels:st.info('No StayNTouch hotels found.');return
+    view=st.radio('StayNTouch workspace',['Weekly updates','Setup & repairs'],horizontal=True,key='weekly_snt_view',label_visibility='collapsed')
+    if view=='Setup & repairs':
+        _render_snt_setup_and_repairs(hotels,discovered_hotels);return
+    by_name=dict(hotels)
+    previous=st.session_state.get('weekly_snt_hotels',[])
+    valid=[name for name in previous if name in by_name]
+    if valid!=previous:st.session_state['weekly_snt_hotels']=valid
+    names=st.multiselect('Hotels to update',list(by_name),key='weekly_snt_hotels',placeholder='Select one or more hotels')
+    jobs=[]
+    for name in names:
         with st.container(border=True):
-            st.subheader(name)
-            try:_render_snt_weekly_property(name,fid,allowed_wbs,preview_mode=(preview_mode or mode=='Multiple hotels'),batch_preview=preview,batch_apply=apply)
-            except Exception as exc:st.error(name+': '+str(exc))
+            st.markdown('**'+name+'**')
+            try:jobs.append(_render_snt_weekly_property(name,by_name[name],allowed_wbs))
+            except Exception as exc:
+                st.error(name+': '+str(exc));jobs.append({'hotel':name,'ready':False,'current':False,'plans':{},'needs':'Check this hotel’s inputs'})
+    signature=tuple((job.get('ui_key',job['hotel']),job.get('fingerprint')) for job in jobs)
+    if st.session_state.get('weekly_snt_input_signature')!=signature:
+        st.session_state.pop('weekly_snt_messages',None)
+        st.session_state['weekly_snt_input_signature']=signature
+    for kind,message in st.session_state.get('weekly_snt_messages',[]):getattr(st,kind)(message)
+    if not jobs:
+        st.caption('Weekly uploads and report choices appear for each selected hotel.');return
+    missing=[job['hotel']+' — '+job.get('needs','complete the required uploads') for job in jobs if not job['ready']]
+    if missing:st.caption('Still needed: '+'; '.join(missing))
+    all_ready=all(job['ready'] for job in jobs)
+    all_previewed=all(job.get('current') and job.get('plans') for job in jobs)
+    c1,c2=st.columns(2)
+    with c1:preview=st.button('Preview updates',key='weekly_snt_preview',type='primary',use_container_width=True,disabled=not all_ready)
+    with c2:save=st.button('Save to Drive',key='weekly_snt_save',use_container_width=True,disabled=not all_previewed)
+    if preview:
+        with st.spinner('Preparing workbook previews...'):messages=_snt_prepare_weekly_jobs(jobs)
+        st.session_state['weekly_snt_messages']=messages;st.rerun()
+    if save:
+        with st.spinner('Saving prepared updates...'):messages=_snt_save_weekly_jobs(get_drive_service(),jobs)
+        st.session_state['weekly_snt_messages']=messages;st.rerun()
+    rows=_snt_weekly_preview_rows(jobs)
+    if rows:
+        st.dataframe(pd.DataFrame(rows),use_container_width=True,hide_index=True)
+        st.caption('Only reports marked Will update will be saved.')
+        with st.expander('Preview details',expanded=False):
+            for job in jobs:
+                if job.get('missing_reports'):
+                    st.warning(job['hotel']+': not prepared — '+', '.join(job['missing_reports'])+'. '+job.get('preparation_notices',''))
+            choices={job['hotel']+' · '+label:(job,plan) for job in jobs for label,plan in job.get('plans',{}).items()}
+            if st.session_state.get('weekly_snt_preview_detail') not in choices:st.session_state.pop('weekly_snt_preview_detail',None)
+            selected=st.selectbox('Report',list(choices),key='weekly_snt_preview_detail')
+            job,plan=choices[selected]
+            st.caption(plan['file_name']+' — '+plan['sheet'])
+            for notice in plan.get('warnings',[]):st.warning(notice)
+            st.dataframe([{'Change':c['label'],'Row':c['row'],'Column':c['col'],'Value':str(c['new_value']) if c['new_value'] is not None else '',
+                           'Status':'Skipped: '+str(c['skip_reason']) if c.get('skip_reason') else 'Will update'} for c in plan['changes']],use_container_width=True,hide_index=True)
+    undo_jobs=[job for job in jobs if job.get('undo_available')]
+    if undo_jobs:
+        with st.popover('Recovery'):
+            st.caption('Restore the previous saved workbooks for: '+', '.join(job['hotel'] for job in undo_jobs))
+            if st.button('Undo previous saves',key='weekly_snt_undo'):
+                messages=[]
+                for job in undo_jobs:
+                    try:
+                        saved,errors=job['undo']()
+                        messages.extend(('success',job['hotel']+': restored '+n) for n in saved)
+                        messages.extend(('error',job['hotel']+': '+str(e)) for e in errors)
+                        st.session_state.pop(job['ui_key']+'drive_plans',None)
+                    except Exception as exc:messages.append(('error',job['hotel']+': '+str(exc)))
+                st.session_state['weekly_snt_messages']=messages;st.rerun()
+
+
+
+def _hilton_shared_srp_context(upload):
+    if upload is None:
+        st.session_state.pop('weekly_hil_srp_cache',None);return None
+    digest=hashlib.sha256(upload.getvalue()).hexdigest()
+    cached=st.session_state.get('weekly_hil_srp_cache')
+    if cached and cached['digest']==digest:return cached['context']
+    try:
+        data=parse_srp_activity(io.BytesIO(upload.getvalue()))
+        try:filters=parse_srp_filters(io.BytesIO(upload.getvalue()))
+        except Exception:filters=None
+        context={'srp':data,'filters':filters}
+    except Exception as exc:context={'error':str(exc)}
+    st.session_state['weekly_hil_srp_cache']={'digest':digest,'context':context}
+    return context
+
+
+def _hilton_prepare_weekly_jobs(cards):
+    if not cards or not all(card['ready'] for card in cards):return [('error','Complete the shared SRP upload and selected hotels’ required inputs before previewing.')]
+    messages=[]
+    for card in cards:
+        try:card['prepare']()
+        except Exception as exc:
+            st.session_state.pop(card['ui_key']+'hil_jobs',None)
+            messages.append(('error',card['hotel']+': '+str(exc)))
+    return messages
+
+
+def _hilton_save_weekly_jobs(service,cards):
+    if not cards or not all(card['current'] and card['jobs'] and not card['blocked'] for card in cards):
+        return [('error','Prepare a current, complete preview for every selected hotel before saving.')]
+    try:
+        for card in cards:
+            for job in card['jobs']:_weekly_assert_unchanged(service,job)
+    except Exception as exc:
+        for card in cards:st.session_state.pop(card['ui_key']+'hil_jobs',None)
+        return [('error','No files were saved. Rebuild the preview: '+str(exc))]
+    messages=[]
+    for card in cards:
+        try:
+            saved,errors=card['save']()
+            messages.extend(('success','Saved '+str(name)) for name in saved)
+            messages.extend(('error',card['hotel']+': '+str(error)) for error in errors)
+        except Exception as exc:messages.append(('error',card['hotel']+': '+str(exc)))
+        finally:st.session_state.pop(card['ui_key']+'hil_jobs',None)
+    return messages
+
+
+def _render_hilton_setup(hotels):
+    task=st.selectbox('Setup',['Monthly ROB setup','Next-year ROB setup'],key='hilton_maintenance_task')
+    by_name=dict(hotels)
+    names=st.multiselect('Hotels',list(by_name),key='hilton_maintenance_hotels')
+    selected=[(name,by_name[name]) for name in names]
+    if not selected:return
+    if task=='Monthly ROB setup':render_portfolio_rob_month_setup(selected,'hil')
+    elif next_year_rob_enabled():render_hilton_next_year_rob_month_setup(selected)
+    else:st.info('Next-year ROB setup is not enabled.')
 
 
 def render_hilton_update(hotels):
     if not hotels:st.info('No Hilton hotels found.');return
-    st.markdown('**Hilton hotels to update**')
-    selected=[];columns=st.columns(3)
-    for i,(name,fid) in enumerate(hotels):
-        with columns[i%3]:
-            if st.checkbox(name,key=f'hil_sel_{fid}'):selected.append((name,fid))
-    st.caption('Upload one SRP Activity export covering all selected hotels. Each hotel still has its own Group Wash upload, Daily T−2 actual inputs and workbook selections. The shared SRP is matched to each hotel by InnCode.')
-    if selected:
-        render_portfolio_rob_month_setup(selected,'hil')
-        if next_year_rob_enabled():render_hilton_next_year_rob_month_setup(selected)
-    shared_srp=st.file_uploader('SRP Activity — all selected Hilton hotels (one file)',type=['xlsx','xls'],key='hil_srp')
-    shared_context=None
-    if shared_srp is not None:
-        try:
-            srp_data=parse_srp_activity(io.BytesIO(shared_srp.getvalue()))
-            try:srp_filters=parse_srp_filters(io.BytesIO(shared_srp.getvalue()))
-            except Exception:srp_filters=None
-            shared_context={'srp':srp_data,'filters':srp_filters}
-        except Exception as exc:
-            shared_context={'error':str(exc)}
-            st.error('Could not read the shared SRP Activity export: '+str(exc))
+    view=st.radio('Hilton workspace',['Weekly updates','Setup & repairs'],horizontal=True,key='weekly_hil_view',label_visibility='collapsed')
+    if view=='Setup & repairs':_render_hilton_setup(hotels);return
+    by_name=dict(hotels)
+    previous=st.session_state.get('weekly_hil_hotels',[]);valid=[name for name in previous if name in by_name]
+    if valid!=previous:st.session_state['weekly_hil_hotels']=valid
+    names=st.multiselect('Hotels to update',list(by_name),key='weekly_hil_hotels',placeholder='Select one or more hotels')
+    if not names:st.caption('The shared SRP upload and each hotel’s Group Wash and Daily entries appear here.');return
+    shared_srp=st.file_uploader('SRP Activity · all selected hotels',type=['xlsx','xls'],key='hil_srp')
+    context=_hilton_shared_srp_context(shared_srp)
+    if context and context.get('error'):st.error('Could not read the shared SRP Activity export: '+context['error'])
+    elif context:
+        filters=context.get('filters');asof=(filters or {}).get('run_date') or datetime.date.today()
+        st.caption(f'SRP as of {asof:%b %d, %Y} · Daily actuals through {asof-datetime.timedelta(days=2):%b %d, %Y} (T−2).')
+        notices=srp_filter_warnings(filters)
+        if notices:st.warning('\n\n'.join(notices))
+        with st.popover('SRP details'):
+            st.caption('Properties in this upload: '+', '.join(sorted(context['srp'])))
+            for line in (filters or {}).get('lines',[]):st.write(line)
+    cards=[]
+    for name in names:
+        with st.container(border=True):
+            st.markdown('**'+name+'**')
+            try:cards.append(_render_hilton_weekly_property([(name,by_name[name])],shared_srp_file=shared_srp,shared_srp_context=context))
+            except Exception as exc:
+                st.error(name+': '+str(exc));cards.append({'hotel':name,'ready':False,'current':False,'jobs':[],'blocked':False,'needs':'Check this hotel’s inputs'})
+    signature=tuple((card.get('ui_key',card['hotel']),card.get('fingerprint')) for card in cards)
+    if st.session_state.get('weekly_hil_input_signature')!=signature:
+        st.session_state.pop('weekly_hil_messages',None);st.session_state['weekly_hil_input_signature']=signature
+    for kind,message in st.session_state.get('weekly_hil_messages',[]):getattr(st,kind)(message)
+    missing=[card['hotel']+' — '+card['needs'] for card in cards if not card['ready']]
+    if missing:st.caption('Still needed: '+'; '.join(missing))
+    all_ready=all(card['ready'] for card in cards)
+    all_current=all(card['current'] and card['jobs'] and not card['blocked'] for card in cards)
     left,right=st.columns(2)
-    with left:preview=st.button('Preview all ready Hilton hotels',disabled=not selected,type='primary',key='weekly_hil_preview_all')
-    with right:apply=st.button('Save all current Hilton previews to Drive',disabled=not selected,key='weekly_hil_apply_all')
-    for name,fid in selected:
-        with st.container(border=True):
-            st.subheader(name)
-            try:_render_hilton_weekly_property([(name,fid)],shared_srp_file=shared_srp,shared_srp_context=shared_context,batch_preview=preview,batch_apply=apply)
-            except Exception as exc:st.error(name+': '+str(exc))
+    with left:preview=st.button('Preview updates',key='weekly_hil_preview',type='primary',use_container_width=True,disabled=not all_ready)
+    with right:save=st.button('Save to Drive',key='weekly_hil_save',use_container_width=True,disabled=not all_current)
+    if preview:
+        with st.spinner('Preparing workbook previews...'):messages=_hilton_prepare_weekly_jobs(cards)
+        st.session_state['weekly_hil_messages']=messages;st.rerun()
+    if save:
+        with st.spinner('Saving prepared updates...'):messages=_hilton_save_weekly_jobs(get_drive_service(),cards)
+        st.session_state['weekly_hil_messages']=messages;st.rerun()
+    rows=[];details={}
+    for card in cards:
+        for job in card['jobs']:
+            label=job['key'].split(' — ',1)[-1]
+            rows.append({'Hotel':card['hotel'],'Report':label,'Drive file':job['file_name'],'Week':job['sheet'],
+                         'Status':'Blocked — ROB missing' if card['blocked'] else 'Will update'})
+            details[job['key']]=(card,job)
+        for label in card.get('missing_reports',[]):rows.append({'Hotel':card['hotel'],'Report':label,'Drive file':'','Week':'','Status':'Not prepared'})
+        if card['blocked']:st.error(card['hotel']+': the selected ROB was not prepared. Resolve it or remove ROB from this update before saving.')
+    if rows:
+        st.dataframe(pd.DataFrame(rows),use_container_width=True,hide_index=True)
+        st.caption('Only reports marked Will update will be saved.')
+        with st.expander('Preview details',expanded=False):
+            for card in cards:
+                for problem in card.get('problems',[]):st.warning(problem)
+            if details:
+                if st.session_state.get('weekly_hil_preview_detail') not in details:st.session_state.pop('weekly_hil_preview_detail',None)
+                selected=st.selectbox('Report',list(details),key='weekly_hil_preview_detail')
+                card,job=details[selected];st.caption(job['file_name']+job.get('note',''))
+                st.dataframe([{'Change':c['label'],'Row':c['row'],'Column':c['col'],'Value':str(c['new_value']) if c['new_value'] is not None else '',
+                               'Status':'Skipped: '+str(c['skip_reason']) if c.get('skip_reason') else 'Will update'} for c in job['changes']],use_container_width=True,hide_index=True)
+    recovery=[card for card in cards if card.get('undo_available')]
+    if recovery:
+        with st.popover('Recovery'):
+            st.caption('Restore the previous saved updates for: '+', '.join(card['hotel'] for card in recovery))
+            if st.button('Undo previous saves',key='weekly_hil_undo'):
+                messages=[]
+                for card in recovery:
+                    try:
+                        saved,errors=undo_portfolio_plans(get_drive_service(),card['ui_key']+'hil_undo')
+                        messages.extend(('success','Restored '+str(name)) for name in saved)
+                        messages.extend(('error',card['hotel']+': '+str(error)) for error in errors)
+                        st.session_state.pop(card['ui_key']+'hil_jobs',None)
+                    except Exception as exc:messages.append(('error',card['hotel']+': '+str(exc)))
+                st.session_state['weekly_hil_messages']=messages;st.rerun()
 
 
-def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=False, batch_preview=False, batch_apply=False):
-    ui_key = 'weekly_snt_' + hashlib.sha256((hotel_name + '|' + str(hotel_id or '')).encode()).hexdigest()[:16] + '_'
-    hotel_id_map = {hotel_name: hotel_id}
-    test_mode = preview_mode
-    start_new_month = False
+
+def _render_snt_month_setup(hotel_name,hotel_id,strategy_calendar_mode='auto',strategy_closed=False):
+    ui_key='weekly_snt_'+hashlib.sha256((hotel_name+'|'+str(hotel_id or '')).encode()).hexdigest()[:16]+'_'
+    hotel_sel=hotel_name;hotel_id_map={hotel_name:hotel_id}
     with st.container(border=True):
-        col_h, col_ref, col_w = st.columns([3, 1, 3])
-        with col_h:
-            hotel_sel = hotel_name
-        with col_ref:
-            st.write('')
-            if st.button('↺', key=ui_key + 'refresh_hotels', help='Refresh hotel list'):
-                get_hotels_from_drive.clear()
-                _all_visible_folders.clear()
-                st.rerun()
-        with col_w:
-            wb_sels = st.pills('Workbooks to update', allowed_wbs, selection_mode='multi', default=allowed_wbs, key=ui_key + 'drive_wb') or []
-        drive_csv = st.file_uploader('CSV — Business on the Books', type=['csv', 'xlsx'], key=ui_key + f'drive_csv_{hotel_sel}')
-        drive_rate_csv = None
-        drive_lighthouse_xlsx = None
-        if 'Strategy Report' in (wb_sels or []):
-            drive_rate_csv = st.file_uploader('SNT Rates & Restrictions', type=['csv', 'xlsx'], key=ui_key + f'drive_rate_csv_{hotel_sel}')
-            drive_lighthouse_xlsx = st.file_uploader('Optional — Lighthouse Compset Rates (.xlsx)', type=['xlsx'], key=ui_key + f'drive_lighthouse_{hotel_sel}', help="Optional for SNT hotels that use Lighthouse. The selected hotel's own rate still comes from SNT; Lighthouse only fills competitors already listed in the Strategy Report.")
-        drive_npu_compare_csv = None
-        if 'ROB' in (wb_sels or []) and 'margaritaville' in hotel_sel.lower():
-            drive_npu_compare_csv = st.file_uploader('Occupancy Statistics — with unpicked group revenue included', type=['xlsx'], key=ui_key + f'drive_npu_compare_{hotel_sel}', width=500)
-        opt_col1, opt_col2 = st.columns(2)
-        forecast_months_out = 0
-        if 'Forecast' in (wb_sels or []):
-            with opt_col1:
-                forecast_months_out = st.number_input('Future Forecast months to include', min_value=0, max_value=12, value=1, step=1, key=ui_key + 'drive_fcst_months_out', help='0 updates only the current Forecast. Choose 1 for next month, 2 for the next two months, etc. For October, choose 2 to include November and December. Missing Forecast workbooks are created automatically.')
-        with opt_col2:
-            start_new_month = st.checkbox('Set up new month', key=ui_key + 'drive_new_month')
-    strategy_calendar_mode='auto';strategy_closed=False;strategy_week='Automatic'
-    if 'Strategy Report' in (wb_sels or []):
-        strategy_week=st.selectbox('Strategy week to update',['Automatic']+STRATEGY_SHEETS,key=ui_key+'drive_strategy_week')
-        calendar_label=st.selectbox('Strategy calendar',['Automatic','April–November seasonal','Year-round'],key=ui_key+'drive_strategy_calendar')
-        strategy_calendar_mode={'Automatic':'auto','April–November seasonal':'seasonal','Year-round':'year_round'}[calendar_label]
-        strategy_closed=st.checkbox('Hotel has closed for the season — start Strategy on April 1',value=False,key=ui_key+'drive_strategy_closed',help='When checked, start Strategy tracking on April 1 of the upcoming operating season, skipping the closed months. This overrides the calendar selection for this build.')
+        today = datetime.date.today()
+        cur_month_dt = today.replace(day=1)
+        prev_month_dt = (cur_month_dt - datetime.timedelta(days=1)).replace(day=1)
+        next_month_dt = (cur_month_dt + datetime.timedelta(days=32)).replace(day=1)
+        month_options = {prev_month_dt.strftime('%B %Y'): prev_month_dt, cur_month_dt.strftime('%B %Y'): cur_month_dt, next_month_dt.strftime('%B %Y'): next_month_dt}
+        month_labels = list(month_options.keys())
+        default_dt = next_month_dt if today.day >= 22 else cur_month_dt
+        sel_month_label = st.selectbox('Month to set up', month_labels, index=month_labels.index(default_dt.strftime('%B %Y')), key=ui_key + 'setup_month_sel')
+        setup_month_dt = month_options[sel_month_label]
+        month_kw = setup_month_dt.strftime('%b%Y').upper()
+        rob_col, sr_col = st.columns(2)
+        with rob_col:
+            st.markdown('**ROB**')
+            if st.button('Set Up New ROB', key=ui_key + 'btn_setup_rob', type='primary', use_container_width=True):
+                try:
+                    svc = get_drive_service()
+                    hotel_id_nm = hotel_id_map.get(hotel_sel, '')
+                    progress = st.progress(0, text=f'{hotel_sel}: starting ROB setup...')
 
-    if start_new_month:
-        with st.container(border=True):
-            today = datetime.date.today()
-            cur_month_dt = today.replace(day=1)
-            prev_month_dt = (cur_month_dt - datetime.timedelta(days=1)).replace(day=1)
-            next_month_dt = (cur_month_dt + datetime.timedelta(days=32)).replace(day=1)
-            month_options = {prev_month_dt.strftime('%B %Y'): prev_month_dt, cur_month_dt.strftime('%B %Y'): cur_month_dt, next_month_dt.strftime('%B %Y'): next_month_dt}
-            month_labels = list(month_options.keys())
-            default_dt = next_month_dt if today.day >= 22 else cur_month_dt
-            sel_month_label = st.selectbox('Month to set up', month_labels, index=month_labels.index(default_dt.strftime('%B %Y')), key=ui_key + 'setup_month_sel')
-            setup_month_dt = month_options[sel_month_label]
-            month_kw = setup_month_dt.strftime('%b%Y').upper()
-            rob_col, sr_col = st.columns(2)
-            with rob_col:
-                st.markdown('**ROB**')
-                if st.button('Set Up New ROB', key=ui_key + 'btn_setup_rob', type='primary', use_container_width=True):
-                    try:
-                        svc = get_drive_service()
-                        hotel_id_nm = hotel_id_map.get(hotel_sel, '')
-                        progress = st.progress(0, text=f'{hotel_sel}: starting ROB setup...')
-
-                        def _snt_progress_cb(value, message):
-                            progress.progress(int(round(value * 100)), text=f'{hotel_sel}: {message}')
-                        rob_name, rob_err, rob_file_id, rob_orig_bytes = setup_new_rob_month(svc, hotel_id_nm, hotel_sel, setup_month_dt, progress_callback=_snt_progress_cb, snt_mode=True)
-                        if rob_name:
-                            progress.progress(100, text=f'{hotel_sel}: complete')
-                        if rob_err and (not rob_name):
-                            if 'storageQuotaExceeded' in str(rob_err):
-                                _, master_name = find_rob_master(svc, hotel_id_nm, setup_month_dt.year)
-                                rob_suffix = hotel_sel.upper()
-                                if master_name and 'ROB' in master_name.upper():
-                                    after = master_name[master_name.upper().find('ROB') + 3:].strip()
-                                    after = after.replace('.xlsx', '').replace('.xlsm', '').replace('.XLSX', '').replace('.XLSM', '').strip()
-                                    if after:
-                                        rob_suffix = after
-                                ext = '.xlsm' if master_name and master_name.lower().endswith('.xlsm') else '.xlsx'
-                                suggested_name = f'{month_kw} ROB {rob_suffix}{ext}'
-                                st.warning(f"Auto-copy requires a Shared Drive. Do this in Google Drive first:\n\n1. Right-click **{master_name or 'the ROB master'}** → *Make a copy*\n2. Rename to: **`{suggested_name}`**\n3. Move into the **{month_kw}** folder\n\nThen click **Set Up New ROB** again.")
-                            else:
-                                st.error(f'ROB setup error: {rob_err}')
+                    def _snt_progress_cb(value, message):
+                        progress.progress(int(round(value * 100)), text=f'{hotel_sel}: {message}')
+                    rob_name, rob_err, rob_file_id, rob_orig_bytes = setup_new_rob_month(svc, hotel_id_nm, hotel_sel, setup_month_dt, progress_callback=_snt_progress_cb, snt_mode=True)
+                    if rob_name:
+                        progress.progress(100, text=f'{hotel_sel}: complete')
+                    if rob_err and (not rob_name):
+                        if 'storageQuotaExceeded' in str(rob_err):
+                            _, master_name = find_rob_master(svc, hotel_id_nm, setup_month_dt.year)
+                            rob_suffix = hotel_sel.upper()
+                            if master_name and 'ROB' in master_name.upper():
+                                after = master_name[master_name.upper().find('ROB') + 3:].strip()
+                                after = after.replace('.xlsx', '').replace('.xlsm', '').replace('.XLSX', '').replace('.XLSM', '').strip()
+                                if after:
+                                    rob_suffix = after
+                            ext = '.xlsm' if master_name and master_name.lower().endswith('.xlsm') else '.xlsx'
+                            suggested_name = f'{month_kw} ROB {rob_suffix}{ext}'
+                            st.warning(f"Auto-copy requires a Shared Drive. Do this in Google Drive first:\n\n1. Right-click **{master_name or 'the ROB master'}** → *Make a copy*\n2. Rename to: **`{suggested_name}`**\n3. Move into the **{month_kw}** folder\n\nThen click **Set Up New ROB** again.")
                         else:
-                            if rob_err:
-                                st.warning(rob_err)
-                            if rob_file_id and rob_orig_bytes is not None:
-                                st.session_state[ui_key + 'setup_undo_rob'] = {'file_id': rob_file_id, 'file_name': rob_name, 'bytes': rob_orig_bytes}
-                            st.success(f"**{rob_name}** ready for {setup_month_dt.strftime('%B %Y')}.")
-                    except Exception as e:
-                        st.error(f'ROB setup error: {e}')
-                if ui_key + 'setup_undo_rob' in st.session_state:
-                    if st.button('↩ Reset ROB to Original', key=ui_key + 'setup_reset_rob', type='secondary', use_container_width=True):
-                        try:
-                            info = st.session_state[ui_key + 'setup_undo_rob']
-                            with st.spinner('Restoring original ROB workbook...'):
-                                drive_upload(get_drive_service(), info['file_id'], info['bytes'], info['file_name'])
-                            del st.session_state[ui_key + 'setup_undo_rob']
-                            st.success(f"**{info['file_name']}** restored to original state.")
-                        except Exception as e:
-                            st.error(f'Reset error: {e}')
-            with sr_col:
-                st.markdown('**Strategy Report**')
-                if st.button('Set Up New SR', key=ui_key + 'btn_setup_new_wb', type='primary', use_container_width=True):
+                            st.error(f'ROB setup error: {rob_err}')
+                    else:
+                        if rob_err:
+                            st.warning(rob_err)
+                        if rob_file_id and rob_orig_bytes is not None:
+                            st.session_state[ui_key + 'setup_undo_rob'] = {'file_id': rob_file_id, 'file_name': rob_name, 'bytes': rob_orig_bytes}
+                        st.success(f"**{rob_name}** ready for {setup_month_dt.strftime('%B %Y')}.")
+                except Exception as e:
+                    st.error(f'ROB setup error: {e}')
+            if ui_key + 'setup_undo_rob' in st.session_state:
+                if st.button('↩ Reset ROB to Original', key=ui_key + 'setup_reset_rob', type='secondary', use_container_width=True):
                     try:
-                        svc = get_drive_service()
-                        hotel_id_nm = hotel_id_map.get(hotel_sel, '')
-                        is_fresh_copy = False
-                        with st.spinner('Step 1 / 3 — locating or creating workbook...'):
-                            existing, find_err = _resolve_drive_workbook_session_cached(svc, hotel_id_nm, hotel_sel, 'Strategy Report', setup_month_dt)
-                            if existing:
-                                st.info(f'Found existing file: **{existing[1]}** — skipping copy.')
-                            else:
-                                is_fresh_copy = True
-                                created_name, create_err = setup_new_sr_month(svc, hotel_id_nm, hotel_sel, setup_month_dt)
-                                if create_err:
-                                    master_id, master_name = find_sr_master(svc, hotel_id_nm, setup_month_dt.year)
-                                    hotel_suffix = ''
-                                    if master_name and 'STRATEGY' in master_name.upper():
-                                        hotel_suffix = master_name[master_name.upper().find('STRATEGY') + len('STRATEGY'):].strip().replace('.xlsx', '').replace('.XLSX', '').strip()
-                                    suggested_name = f'{month_kw} STRATEGY {hotel_suffix}.xlsx'.strip()
-                                    if 'storageQuotaExceeded' in str(create_err):
-                                        st.warning(f"Auto-copy requires a Shared Drive. Do this in Google Drive first:\n\n1. Right-click **{master_name or 'the SR master'}** → *Make a copy*\n2. Rename to: **`{suggested_name}`**\n3. Move into the **{month_kw}** folder\n\nThen click **Set Up New SR** again.")
-                                    else:
-                                        st.error(f'Could not create workbook: {create_err}')
-                                    st.stop()
-                        with st.spinner('Step 2 / 3 — loading reference workbooks...'):
-                            prev_month_dt = (setup_month_dt - datetime.timedelta(days=1)).replace(day=1)
-                            ly_month_dt = setup_month_dt.replace(year=setup_month_dt.year - 1)
-                            prev_month_sr_wb = _load_wb_from_drive(svc, hotel_id_nm, hotel_sel, 'Strategy Report', prev_month_dt, data_only=False)
-                            ly_sr_wb = _load_wb_from_drive(svc, hotel_id_nm, hotel_sel, 'Strategy Report', ly_month_dt)
-                        st.info(f"Prev month ({prev_month_dt.strftime('%b %Y')}): {('✓' if prev_month_sr_wb else '✗ not found')}")
-                        st.info(f"Last year  ({ly_month_dt.strftime('%b %Y')}): {('✓' if ly_sr_wb else '✗ not found')}")
-                        with st.spinner('Step 3 / 3 — populating all weeks...'):
-                            result, err = _resolve_drive_workbook_session_cached(svc, hotel_id_nm, hotel_sel, 'Strategy Report', setup_month_dt)
-                            if err:
-                                st.error(f'Cannot open new workbook: {err}')
-                                st.stop()
-                            file_id, file_name = result
-                            wb_bytes = drive_download(svc, file_id)
-                            original_bytes = wb_bytes
-                            wb = openpyxl.load_workbook(io.BytesIO(wb_bytes), data_only=False)
-                            if is_fresh_copy:
-                                clear_tab_colors(wb, STRATEGY_SHEETS)
-                            restructure_sr_dates(wb, setup_month_dt)
-                            first_ws = wb[STRATEGY_SHEETS[0]] if STRATEGY_SHEETS[0] in wb.sheetnames else None
-                            num_rows = _count_sheet_data_rows(first_ws) if first_ws else 365
-                            full_scope_start = setup_month_dt
-                            full_scope_end = setup_month_dt + datetime.timedelta(days=max(0, num_rows - 1))
-                            wb._strategy_history_pool=_strategy_load_history_pool(svc,hotel_id_nm,hotel_sel,setup_month_dt,ly_sr_wb)
-                            total_written = 0
-                            for sheet_name in STRATEGY_SHEETS:
-                                if sheet_name not in wb.sheetnames:
-                                    continue
-                                week_asof=_strategy_setup_week_asof(prev_month_sr_wb,setup_month_dt,sheet_name)
-                                _strategy_prepare_calendar(wb,sheet_name,week_asof,history=ly_sr_wb,mode=strategy_calendar_mode,closed=strategy_closed)
-                                changes = build_strategy_change_plan(None, wb, sheet_name, prev_month_wb=prev_month_sr_wb, ly_wb=ly_sr_wb, scope_start=full_scope_start, scope_end=full_scope_end,as_of=week_asof)
-                                apply_strategy_changes(wb, sheet_name, changes)
-                                total_written += len([c for c in changes if not c.get('skip_reason')])
-                            strip_tables(wb)
-                            out = io.BytesIO()
-                            wb.save(out)
-                            drive_upload(svc, file_id, out.getvalue(), file_name)
-                            st.session_state[ui_key + 'setup_undo_sr'] = {'file_id': file_id, 'file_name': file_name, 'bytes': original_bytes}
-                        st.success(f"**{file_name}** is set up for {setup_month_dt.strftime('%B %Y')}. Populated **{total_written}** cells across all weeks.")
+                        info = st.session_state[ui_key + 'setup_undo_rob']
+                        with st.spinner('Restoring original ROB workbook...'):
+                            drive_upload(get_drive_service(), info['file_id'], info['bytes'], info['file_name'])
+                        del st.session_state[ui_key + 'setup_undo_rob']
+                        st.success(f"**{info['file_name']}** restored to original state.")
                     except Exception as e:
-                        st.error(f'Setup error: {e}')
-                if ui_key + 'setup_undo_sr' in st.session_state:
-                    if st.button('↩ Reset SR to Original', key=ui_key + 'setup_reset_sr', type='secondary', use_container_width=True):
-                        try:
-                            info = st.session_state[ui_key + 'setup_undo_sr']
-                            with st.spinner('Restoring original SR workbook...'):
-                                drive_upload(get_drive_service(), info['file_id'], info['bytes'], info['file_name'])
-                            del st.session_state[ui_key + 'setup_undo_sr']
-                            st.success(f"**{info['file_name']}** restored to original state.")
-                        except Exception as e:
-                            st.error(f'Reset error: {e}')
+                        st.error(f'Reset error: {e}')
+        with sr_col:
+            st.markdown('**Strategy Report**')
+            if st.button('Set Up New SR', key=ui_key + 'btn_setup_new_wb', type='primary', use_container_width=True):
+                try:
+                    svc = get_drive_service()
+                    hotel_id_nm = hotel_id_map.get(hotel_sel, '')
+                    is_fresh_copy = False
+                    with st.spinner('Step 1 / 3 — locating or creating workbook...'):
+                        existing, find_err = _resolve_drive_workbook_session_cached(svc, hotel_id_nm, hotel_sel, 'Strategy Report', setup_month_dt)
+                        if existing:
+                            st.info(f'Found existing file: **{existing[1]}** — skipping copy.')
+                        else:
+                            is_fresh_copy = True
+                            created_name, create_err = setup_new_sr_month(svc, hotel_id_nm, hotel_sel, setup_month_dt)
+                            if create_err:
+                                master_id, master_name = find_sr_master(svc, hotel_id_nm, setup_month_dt.year)
+                                hotel_suffix = ''
+                                if master_name and 'STRATEGY' in master_name.upper():
+                                    hotel_suffix = master_name[master_name.upper().find('STRATEGY') + len('STRATEGY'):].strip().replace('.xlsx', '').replace('.XLSX', '').strip()
+                                suggested_name = f'{month_kw} STRATEGY {hotel_suffix}.xlsx'.strip()
+                                if 'storageQuotaExceeded' in str(create_err):
+                                    st.warning(f"Auto-copy requires a Shared Drive. Do this in Google Drive first:\n\n1. Right-click **{master_name or 'the SR master'}** → *Make a copy*\n2. Rename to: **`{suggested_name}`**\n3. Move into the **{month_kw}** folder\n\nThen click **Set Up New SR** again.")
+                                else:
+                                    st.error(f'Could not create workbook: {create_err}')
+                                st.stop()
+                    with st.spinner('Step 2 / 3 — loading reference workbooks...'):
+                        prev_month_dt = (setup_month_dt - datetime.timedelta(days=1)).replace(day=1)
+                        ly_month_dt = setup_month_dt.replace(year=setup_month_dt.year - 1)
+                        prev_month_sr_wb = _load_wb_from_drive(svc, hotel_id_nm, hotel_sel, 'Strategy Report', prev_month_dt, data_only=False)
+                        ly_sr_wb = _load_wb_from_drive(svc, hotel_id_nm, hotel_sel, 'Strategy Report', ly_month_dt)
+                    st.info(f"Prev month ({prev_month_dt.strftime('%b %Y')}): {('✓' if prev_month_sr_wb else '✗ not found')}")
+                    st.info(f"Last year  ({ly_month_dt.strftime('%b %Y')}): {('✓' if ly_sr_wb else '✗ not found')}")
+                    with st.spinner('Step 3 / 3 — populating all weeks...'):
+                        result, err = _resolve_drive_workbook_session_cached(svc, hotel_id_nm, hotel_sel, 'Strategy Report', setup_month_dt)
+                        if err:
+                            st.error(f'Cannot open new workbook: {err}')
+                            st.stop()
+                        file_id, file_name = result
+                        wb_bytes = drive_download(svc, file_id)
+                        original_bytes = wb_bytes
+                        wb = openpyxl.load_workbook(io.BytesIO(wb_bytes), data_only=False)
+                        if is_fresh_copy:
+                            clear_tab_colors(wb, STRATEGY_SHEETS)
+                        restructure_sr_dates(wb, setup_month_dt)
+                        first_ws = wb[STRATEGY_SHEETS[0]] if STRATEGY_SHEETS[0] in wb.sheetnames else None
+                        num_rows = _count_sheet_data_rows(first_ws) if first_ws else 365
+                        full_scope_start = setup_month_dt
+                        full_scope_end = setup_month_dt + datetime.timedelta(days=max(0, num_rows - 1))
+                        wb._strategy_history_pool=_strategy_load_history_pool(svc,hotel_id_nm,hotel_sel,setup_month_dt,ly_sr_wb)
+                        total_written = 0
+                        for sheet_name in STRATEGY_SHEETS:
+                            if sheet_name not in wb.sheetnames:
+                                continue
+                            week_asof=_strategy_setup_week_asof(prev_month_sr_wb,setup_month_dt,sheet_name)
+                            _strategy_prepare_calendar(wb,sheet_name,week_asof,history=ly_sr_wb,mode=strategy_calendar_mode,closed=strategy_closed)
+                            changes = build_strategy_change_plan(None, wb, sheet_name, prev_month_wb=prev_month_sr_wb, ly_wb=ly_sr_wb, scope_start=full_scope_start, scope_end=full_scope_end,as_of=week_asof)
+                            apply_strategy_changes(wb, sheet_name, changes)
+                            total_written += len([c for c in changes if not c.get('skip_reason')])
+                        strip_tables(wb)
+                        out = io.BytesIO()
+                        wb.save(out)
+                        drive_upload(svc, file_id, out.getvalue(), file_name)
+                        st.session_state[ui_key + 'setup_undo_sr'] = {'file_id': file_id, 'file_name': file_name, 'bytes': original_bytes}
+                    st.success(f"**{file_name}** is set up for {setup_month_dt.strftime('%B %Y')}. Populated **{total_written}** cells across all weeks.")
+                except Exception as e:
+                    st.error(f'Setup error: {e}')
+            if ui_key + 'setup_undo_sr' in st.session_state:
+                if st.button('↩ Reset SR to Original', key=ui_key + 'setup_reset_sr', type='secondary', use_container_width=True):
+                    try:
+                        info = st.session_state[ui_key + 'setup_undo_sr']
+                        with st.spinner('Restoring original SR workbook...'):
+                            drive_upload(get_drive_service(), info['file_id'], info['bytes'], info['file_name'])
+                        del st.session_state[ui_key + 'setup_undo_sr']
+                        st.success(f"**{info['file_name']}** restored to original state.")
+                    except Exception as e:
+                        st.error(f'Reset error: {e}')
+
+
+
+def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=False,batch_preview=False,batch_apply=False):
+    # A property only collects inputs and exposes its established build/save
+    # operations. The workspace renders the single shared pair of actions.
+    ui_key='weekly_snt_'+hashlib.sha256((hotel_name+'|'+str(hotel_id or '')).encode()).hexdigest()[:16]+'_'
+    hotel_sel=hotel_name;hotel_id_map={hotel_name:hotel_id}
+    wb_sels=st.pills('Reports to update',allowed_wbs,selection_mode='multi',default=allowed_wbs,key=ui_key+'drive_wb') or []
+    core_cols=st.columns(2 if 'Strategy Report' in wb_sels else 1)
+    with core_cols[0]:drive_csv=st.file_uploader('Business on the Books',type=['csv','xlsx'],key=ui_key+f'drive_csv_{hotel_sel}')
+    drive_rate_csv=drive_lighthouse_xlsx=drive_npu_compare_csv=None
+    if 'Strategy Report' in wb_sels:
+        with core_cols[1]:drive_rate_csv=st.file_uploader('Rates & Restrictions',type=['csv','xlsx'],key=ui_key+f'drive_rate_csv_{hotel_sel}')
+    has_comparison='ROB' in wb_sels and 'margaritaville' in hotel_sel.lower()
+    if 'Strategy Report' in wb_sels or has_comparison:
+        with st.popover('Additional reports'):
+            if 'Strategy Report' in wb_sels:
+                drive_lighthouse_xlsx=st.file_uploader('Lighthouse competitor rates · optional',type=['xlsx'],key=ui_key+f'drive_lighthouse_{hotel_sel}')
+            if has_comparison:
+                drive_npu_compare_csv=st.file_uploader('Occupancy Statistics · unpicked group revenue',type=['xlsx'],key=ui_key+f'drive_npu_compare_{hotel_sel}')
+    strategy_calendar_mode='auto';strategy_closed=False;strategy_week='Automatic';forecast_months_out=0
+    if 'Strategy Report' in wb_sels:
+        strategy_closed=st.checkbox('Hotel has closed for the season — start Strategy on April 1',value=False,key=ui_key+'drive_strategy_closed')
+    if any(t in wb_sels for t in ('Strategy Report','Forecast')):
+        with st.popover('Report options'):
+            if 'Forecast' in wb_sels:
+                forecast_months_out=st.number_input('Future forecast months',min_value=0,max_value=12,value=1,step=1,key=ui_key+'drive_fcst_months_out',help='0 updates this month only. Missing monthly workbooks are created as needed.')
+            if 'Strategy Report' in wb_sels:
+                strategy_week=st.selectbox('Strategy week',['Automatic']+STRATEGY_SHEETS,key=ui_key+'drive_strategy_week')
+                calendar_label=st.selectbox('Operating calendar',['Automatic','April–November seasonal','Year-round'],key=ui_key+'drive_strategy_calendar',disabled=strategy_closed)
+                strategy_calendar_mode={'Automatic':'auto','April–November seasonal':'seasonal','Year-round':'year_round'}[calendar_label]
+
+    build_notices=[]
+    def _snt_build_notice(kind,message):
+        build_notices.append((kind,str(message)));getattr(st,kind)(message)
 
     def build_all_plans(svc, hotel_sel, hotel_id, wb_sels, df, rate_df, forecast_months_out=0, npu_compare_df=None, lighthouse_data=None, strategy_calendar_mode='auto', strategy_closed=False, strategy_week='Automatic'):
         today = datetime.date.today()
@@ -27142,7 +27361,7 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
             else:
                 result, err, created_now = _ensure_monthly_workbook(svc, hotel_id, hotel_sel, wb_type, current_month)
             if err or not result:
-                st.error(f'{wb_type}: {err}')
+                _snt_build_notice('error',f'{wb_type}: {err}')
                 continue
             file_id, file_name = result
             wb_bytes, source_revision = _weekly_download_snapshot(svc, file_id)
@@ -27191,7 +27410,7 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
                     bob_summary = ' · BOB file not loaded'
                 st.info(f'Strategy Report: **{file_name}** → **{sheet}** · {date_summary}{bob_summary}')
                 if not own_debug:
-                    st.warning(f'{sheet}: date rows could not be mapped on this tab, so daily Strategy values may not populate.')
+                    _snt_build_notice('warning',f'{sheet}: date rows could not be mapped on this tab, so daily Strategy values may not populate.')
                 wb._strategy_history_pool=strategy_history_pool
                 changes = build_strategy_change_plan(df, wb, sheet, prev_month_wb=prev_month_sr_wb, ly_wb=ly_sr_wb, scope_start=strategy_scope_start, scope_end=strategy_scope_end)
                 warnings = []
@@ -27223,7 +27442,7 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
                 changes, warnings = build_forecast_change_plan(df, wb[sheet], rob_wb=current_rob_wb, is_wk1=sheet == FORECAST_SHEETS[0])
                 operational = [c for c in changes if not c.get('skip_reason') and (c.get('label', '').startswith('Rooms Sold') or c.get('label', '').startswith('ADR OTB') or c.get('label', '').startswith('Revenue (actual)'))]
                 if not operational:
-                    st.warning(f'Forecast ({current_month:%b %Y}): no daily rooms, ADR, or revenue values matched the destination dates. The workbook was not queued, so an as-of-date-only update cannot be saved.')
+                    _snt_build_notice('warning',f'Forecast ({current_month:%b %Y}): no daily rooms, ADR, or revenue values matched the destination dates. The workbook was not queued, so an as-of-date-only update cannot be saved.')
                     continue
             original_strategy_bytes=None
             if wb_type=='Strategy Report':
@@ -27241,16 +27460,16 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
                     st.info(f'{future_month_dt:%B %Y} Forecast not found — creating from Forecast template...')
                     created_name, setup_err = setup_new_forecast_month(svc, hotel_id, hotel_sel, future_month_dt)
                     if setup_err and (not created_name):
-                        st.warning(f'{future_month_dt:%B %Y} Forecast: {setup_err}')
+                        _snt_build_notice('warning',f'{future_month_dt:%B %Y} Forecast: {setup_err}')
                         fm_result = None
                     else:
                         if setup_err:
-                            st.warning(setup_err)
+                            _snt_build_notice('warning',setup_err)
                         else:
                             st.success(f'Created **{created_name}** for {future_month_dt:%B %Y}.')
                         fm_result, fm_err = resolve_drive_workbook(svc, hotel_id, hotel_sel, 'Forecast', month_date=future_month_dt)
                         if fm_err:
-                            st.warning(f'Still could not find {future_month_dt:%B %Y} Forecast after creation: {fm_err}')
+                            _snt_build_notice('warning',f'Still could not find {future_month_dt:%B %Y} Forecast after creation: {fm_err}')
                             fm_result = None
                 if not fm_result:
                     continue
@@ -27260,7 +27479,7 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
                     all_plans[f'Forecast ({future_month_dt:%b %Y})'] = _snt_future_forecast_job(svc, hotel_id, hotel_sel, future_month_dt, df, fm_file_id, fm_file_name, fm_bytes)
                     all_plans[f'Forecast ({future_month_dt:%b %Y})']['source_revision']=fm_revision
                 except ValueError as exc:
-                    st.warning(f'{future_month_dt:%B %Y} Forecast: {exc}')
+                    _snt_build_notice('warning',f'{future_month_dt:%B %Y} Forecast: {exc}')
         return all_plans
 
     def _snapshot_changes(wb, sheet_name, changes):
@@ -27320,184 +27539,122 @@ def _render_snt_weekly_property(hotel_name, hotel_id, allowed_wbs, preview_mode=
         if saved:
             del st.session_state[ui_key + 'undo_snapshot']
         return (saved, errors)
-    ready = drive_csv and wb_sels and bool(hotel_id)
-    source_fingerprint = _weekly_upload_fingerprint({'snapshot_policy':'strategy_snapshot_continuity_v3','strategy_calendar':strategy_calendar_mode,'strategy_closed':strategy_closed,'strategy_week':strategy_week,'as_of': datetime.date.today(), 'hotel': hotel_name, 'folder': hotel_id, 'workbooks': wb_sels, 'bob': drive_csv, 'rates': drive_rate_csv, 'lighthouse': drive_lighthouse_xlsx, 'npu': drive_npu_compare_csv, 'forecast_months': forecast_months_out})
-    if st.session_state.get(ui_key + 'drive_preview_fingerprint') != source_fingerprint:
-        st.session_state.pop(ui_key + 'drive_plans', None)
-    if not ready:
-        st.info('Upload this hotel’s Business on the Books report and select its workbooks to prepare a preview.')
-    if batch_apply and ui_key + 'drive_plans' not in st.session_state:
-        st.info('This hotel was not saved: prepare a current preview for these uploads first.')
-    if test_mode:
-        if ready and st.button('Preview Changes', key=ui_key + 'drive_preview') or (batch_preview and ready):
-            try:
-                svc = get_drive_service()
-                df = parse_bob_source(drive_csv) if drive_csv else None
-                rate_df = parse_rate_csv(drive_rate_csv.getvalue()) if drive_rate_csv else None
-                lighthouse_data = parse_lighthouse_rates_xlsx(drive_lighthouse_xlsx.getvalue()) if drive_lighthouse_xlsx else None
-                npu_compare_df = parse_bob_source(drive_npu_compare_csv) if drive_npu_compare_csv else None
-                st.session_state[ui_key + 'drive_plans'] = build_all_plans(svc, hotel_sel, hotel_id_map.get(hotel_sel, ''), wb_sels, df, rate_df, forecast_months_out, npu_compare_df, lighthouse_data, strategy_calendar_mode, strategy_closed, strategy_week)
-                st.session_state[ui_key + 'drive_hotel_sel'] = hotel_sel
-                st.session_state[ui_key + 'drive_preview_fingerprint'] = source_fingerprint
-            except Exception as e:
-                st.error(f'Drive error: {e}')
-        if ui_key + 'drive_plans' in st.session_state:
-            all_plans = st.session_state[ui_key + 'drive_plans']
-            for wb_type, plan in all_plans.items():
-                st.subheader(wb_type)
-                st.caption(f"File: **{plan['file_name']}** — Tab: **{plan['sheet']}**")
-                for w in plan['warnings']:
-                    st.warning(w)
-                ch = plan['changes']
-                will_write = [c for c in ch if not c['skip_reason']]
-                skipped = [c for c in ch if c['skip_reason']]
-                c1, c2 = st.columns(2)
-                c1.metric('Cells to update', len(will_write))
-                c2.metric('Skipped', len(skipped))
-                st.dataframe([{'Label': c['label'], 'Row': c['row'], 'Col': c['col'], 'Value': c['new_value'], 'Status': '✅ will write' if not c['skip_reason'] else f"⚠️ skip ({c['skip_reason']})"} for c in ch], use_container_width=True)
-            if st.button('Confirm and Save All to Google Drive', key=ui_key + 'drive_apply') or batch_apply:
-                try:
-                    saved, errors = apply_and_upload(get_drive_service(), all_plans)
-                    if saved:
-                        st.session_state.pop(ui_key + 'drive_plans', None)
-                    for name in saved:
-                        st.success(f'Saved **{name}** to Google Drive.')
-                    for err in errors:
-                        st.error(err)
-                except Exception as e:
-                    st.error(f'Drive error: {e}')
-    elif ready and st.button('Upload Data to Workbooks', key=ui_key + 'drive_go', type='primary'):
-        try:
-            svc = get_drive_service()
-            df = parse_bob_source(drive_csv) if drive_csv else None
-            rate_df = parse_rate_csv(drive_rate_csv.getvalue()) if drive_rate_csv else None
-            lighthouse_data = parse_lighthouse_rates_xlsx(drive_lighthouse_xlsx.getvalue()) if drive_lighthouse_xlsx else None
-            npu_compare_df = parse_bob_source(drive_npu_compare_csv) if drive_npu_compare_csv else None
-            with st.spinner('Updating workbooks in Google Drive...'):
-                all_plans = build_all_plans(svc, hotel_sel, hotel_id_map.get(hotel_sel, ''), wb_sels, df, rate_df, forecast_months_out, npu_compare_df, lighthouse_data, strategy_calendar_mode, strategy_closed, strategy_week)
-                saved, errors = apply_and_upload(svc, all_plans)
-            for name in saved:
-                st.success(f'Saved **{name}** to Google Drive.')
-            for err in errors:
-                st.error(err)
-        except Exception as e:
-            st.error(f'Drive error: {e}')
-    if ui_key + 'undo_snapshot' in st.session_state:
-        st.divider()
-        undo_col, _ = st.columns([2, 5])
-        with undo_col:
-            if st.button('↩ Undo Last Upload', key=ui_key + 'undo_all', type='secondary', use_container_width=True):
-                try:
-                    with st.spinner('Restoring original values...'):
-                        saved, errors = undo_all_changes(get_drive_service())
-                    for name in saved:
-                        st.success(f'Restored **{name}** to original state.')
-                    for err in errors:
-                        st.error(err)
-                except Exception as e:
-                    st.error(f'Undo error: {e}')
+    ready=bool(drive_csv and wb_sels and hotel_id)
+    source_fingerprint=_weekly_upload_fingerprint({'snapshot_policy':'strategy_snapshot_continuity_v3','strategy_calendar':strategy_calendar_mode,'strategy_closed':strategy_closed,'strategy_week':strategy_week,'as_of':datetime.date.today(),'hotel':hotel_name,'folder':hotel_id,'workbooks':wb_sels,'bob':drive_csv,'rates':drive_rate_csv,'lighthouse':drive_lighthouse_xlsx,'npu':drive_npu_compare_csv,'forecast_months':forecast_months_out})
+    if st.session_state.get(ui_key+'drive_preview_fingerprint')!=source_fingerprint:
+        for suffix in ('drive_plans','drive_preview_missing','drive_preparation_notices'):st.session_state.pop(ui_key+suffix,None)
+    plans=st.session_state.get(ui_key+'drive_plans',{})
 
-def _render_hilton_weekly_property(hotels, shared_srp_file, shared_srp_context=None, batch_preview=False, batch_apply=False):
-    """Run the established Hilton calculations for one hotel’s own reports."""
-    if not hotels:
-        st.info('No Hilton properties found in Drive.')
-        return
-    ui_key = 'weekly_hil_' + hashlib.sha256((hotels[0][0] + '|' + str(hotels[0][1] or '')).encode()).hexdigest()[:16] + '_'
-    st.caption('This hotel uses the shared SRP upload above. Upload its Group Wash and enter its Daily report figures below.')
-    with st.container(border=True):
-        selected=list(hotels)
-        hilton_workbooks = portfolio_workbook_options('Hilton')
-        hilton_default_workbooks = [w for w in hilton_workbooks if w != NEXT_YEAR_ROB_TYPE]
-        wb_sels = st.pills('Workbooks to update', hilton_workbooks, selection_mode='multi', default=hilton_default_workbooks, key=ui_key + 'hil_wb') or []
-        hil_forecast_months_out = st.number_input('Future Forecast months to include', min_value=0, max_value=12, value=1, step=1, key=ui_key + 'hil_fcst_months_out', disabled='Forecast' not in wb_sels, help="0 updates only the current Forecast. Choose 1 for next month, 2 for the next two months, etc. Missing Forecast files are created automatically from the Forecast template and receive the matching month's ROB budget.")
-        srp_file = shared_srp_file
-        wash_files = {}
-        if selected:
-            st.markdown('**Group Wash report — one per property**')
-            wcols = st.columns(2)
-            for i, (name, fid) in enumerate(selected):
-                with wcols[i % 2]:
-                    wash_files[name] = st.file_uploader('Group Wash — this hotel', type=['xlsx'], key=ui_key + f'hil_wash_{fid}')
-        hilton_manual_mtd = {}
-    if not selected:
-        st.info('Select at least one property.')
-        return
-    if not srp_file:
-        st.info('Upload the SRP Activity export to continue.')
-        return
-    if shared_srp_context is not None:
-        if shared_srp_context.get('error'):
-            st.info('Correct the shared SRP upload above before previewing this hotel.');return
-        srp=shared_srp_context['srp'];srp_filters=shared_srp_context.get('filters')
-    else:
-        try:srp=parse_srp_activity(io.BytesIO(srp_file.getvalue()))
-        except Exception as exc:
-            st.error('Could not read the SRP Activity export: '+str(exc));return
-        try:srp_filters=parse_srp_filters(io.BytesIO(srp_file.getvalue()))
-        except Exception:srp_filters=None
-    st.success('SRP Activity covers {}: {}'.format(f'{len(srp)} propert' + ('y' if len(srp) == 1 else 'ies'), ', '.join((f"{c} ({srp[c]['name']})" if srp[c].get('name') else c for c in sorted(srp)))))
-    for msg in srp_filter_warnings(srp_filters):
-        st.warning(msg)
-    hilton_as_of = srp_filters.get('run_date') if srp_filters and srp_filters.get('run_date') else datetime.date.today()
-    if srp_filters and srp_filters.get('lines'):
-        with st.expander('Filters this export was run with'):
-            for line in srp_filters['lines']:
-                st.markdown(f'- {line}')
-            st.caption('Booked Date should match the report run date. For the current month, the ROB combines Daily actuals through T-2 with live OTB from T-1 through month end. The Forecast remains separate: T-1 stays blank for manual daily actual entry, while T and future dates use SRP OTB.')
-    if selected and 'ROB' in wb_sels:
-        t2 = hilton_as_of - datetime.timedelta(days=2)
-        with st.container(border=True):
-            st.markdown(f'**Current-month Daily actuals through {t2:%b %d, %Y} (T-2)**')
-            st.caption('Enter cumulative actual Room Nights and Revenue from the Daily report. Group is entered separately. The ROB adds live OTB from T-1 through month end. Permanent inputs appear only for Northbrook, Kansas City, Memphis, and Nashua.')
-            for name, fid in selected:
-                st.markdown(f'**{name}**')
-                c1, c2, c3, c4 = st.columns(4)
-                with c1:
-                    total_rooms = st.number_input('Total Room Nights', min_value=0.0, value=None, step=1.0, key=ui_key + f'hil_daily_total_rooms_{fid}')
-                with c2:
-                    total_revenue = st.number_input('Total Revenue', min_value=0.0, value=None, step=100.0, format='%.2f', key=ui_key + f'hil_daily_total_revenue_{fid}')
-                with c3:
-                    group_rooms = st.number_input('Group Room Nights', min_value=0.0, value=None, step=1.0, key=ui_key + f'hil_daily_group_rooms_{fid}')
-                with c4:
-                    group_revenue = st.number_input('Group Revenue', min_value=0.0, value=None, step=100.0, format='%.2f', key=ui_key + f'hil_daily_group_revenue_{fid}')
-                permanent_enabled = _hilton_has_permanent_rooms(name)
-                permanent_rooms = permanent_revenue = None
-                if permanent_enabled:
-                    p1, p2, _ = st.columns([1, 1, 2])
-                    with p1:
-                        permanent_rooms = st.number_input('Permanent Room Nights', min_value=0.0, value=None, step=1.0, key=ui_key + f'hil_daily_perm_rooms_{fid}')
-                    with p2:
-                        permanent_revenue = st.number_input('Permanent Revenue', min_value=0.0, value=None, step=100.0, format='%.2f', key=ui_key + f'hil_daily_perm_revenue_{fid}')
-                hilton_manual_mtd[name] = {'total_rooms': total_rooms, 'total_revenue': total_revenue, 'group_rooms': group_rooms, 'group_revenue': group_revenue, 'permanent_enabled': permanent_enabled, 'permanent_rooms': permanent_rooms, 'permanent_revenue': permanent_revenue, 'through': t2}
-    codes = {name: _match_inncode(name, srp) for name, _ in selected}
-    unmatched = [n for n, c in codes.items() if not c]
-    if unmatched:
-        st.warning(f"**Not in this SRP export, so {('it' if len(unmatched) == 1 else 'they')} cannot be run: {', '.join(unmatched)}.** Re-run the SRP Activity report with every selected property ticked, or deselect {('it' if len(unmatched) == 1 else 'them')} here.")
-        if len(unmatched) == len(selected):
-            return
-    missing_wash = [n for n, _ in selected if not wash_files.get(n)]
-    if missing_wash:
-        st.info(f"Waiting on Group Wash report for: {', '.join(missing_wash)}")
-        return
-    missing_daily = []
+    def prepare_current_preview():
+        st.session_state.pop(ui_key+'drive_plans',None)
+        for uploaded in (drive_csv,drive_npu_compare_csv):
+            if uploaded is not None:uploaded.seek(0)
+        df=parse_bob_source(drive_csv) if drive_csv else None
+        rate_df=parse_rate_csv(drive_rate_csv.getvalue()) if drive_rate_csv else None
+        lighthouse_data=parse_lighthouse_rates_xlsx(drive_lighthouse_xlsx.getvalue()) if drive_lighthouse_xlsx else None
+        npu_compare_df=parse_bob_source(drive_npu_compare_csv) if drive_npu_compare_csv else None
+        build_notices.clear()
+        prepared=build_all_plans(get_drive_service(),hotel_sel,hotel_id,wb_sels,df,rate_df,forecast_months_out,npu_compare_df,lighthouse_data,strategy_calendar_mode,strategy_closed,strategy_week)
+        expected=list(wb_sels)
+        if 'Forecast' in wb_sels:
+            future=datetime.date.today().replace(day=1)
+            for _ in range(int(forecast_months_out or 0)):
+                future=(future+datetime.timedelta(days=32)).replace(day=1)
+                expected.append(f'Forecast ({future:%b %Y})')
+        missing=[name for name in expected if name not in prepared]
+        details='; '.join(message for _,message in build_notices)
+        if not prepared:raise ValueError('No workbook updates could be prepared. '+details)
+        st.session_state[ui_key+'drive_preview_missing']=missing
+        st.session_state[ui_key+'drive_preparation_notices']=details
+        st.session_state[ui_key+'drive_plans']=prepared
+        st.session_state[ui_key+'drive_hotel_sel']=hotel_sel
+        st.session_state[ui_key+'drive_preview_fingerprint']=source_fingerprint
+        return prepared
+
+    def save_current_preview():
+        if st.session_state.get(ui_key+'drive_preview_fingerprint')!=source_fingerprint:raise ValueError('The uploads changed. Preview them again before saving.')
+        current=st.session_state.get(ui_key+'drive_plans')
+        if not current:raise ValueError('Prepare a current preview before saving.')
+        return apply_and_upload(get_drive_service(),current)
+
+    needs='Business on the Books' if not drive_csv else 'select reports' if not wb_sels else 'Drive folder' if not hotel_id else ''
+    return {'hotel':hotel_name,'ui_key':ui_key,'ready':ready,'needs':needs,'plans':plans,'fingerprint':source_fingerprint,
+            'missing_reports':st.session_state.get(ui_key+'drive_preview_missing',[]) if plans else [],
+            'preparation_notices':st.session_state.get(ui_key+'drive_preparation_notices',''),
+            'current':bool(plans) and st.session_state.get(ui_key+'drive_preview_fingerprint')==source_fingerprint,
+            'prepare':prepare_current_preview,'save':save_current_preview,
+            'undo':lambda:undo_all_changes(get_drive_service()),'undo_available':bool(st.session_state.get(ui_key+'undo_snapshot'))}
+
+
+def _render_hilton_weekly_property(hotels,shared_srp_file,shared_srp_context=None,batch_preview=False,batch_apply=False):
+    if not hotels:return None
+    selected=list(hotels);name,fid=selected[0]
+    ui_key='weekly_hil_'+hashlib.sha256((name+'|'+str(fid or '')).encode()).hexdigest()[:16]+'_'
+    context=shared_srp_context if shared_srp_context is not None else _hilton_shared_srp_context(shared_srp_file)
+    valid_srp=bool(shared_srp_file is not None and context and not context.get('error'))
+    srp=context.get('srp',{}) if valid_srp else {};srp_filters=context.get('filters') if valid_srp else None
+    srp_file=shared_srp_file
+    hilton_as_of=(srp_filters or {}).get('run_date') or datetime.date.today()
+    hilton_workbooks=portfolio_workbook_options('Hilton')
+    hilton_default_workbooks=[w for w in hilton_workbooks if w!=NEXT_YEAR_ROB_TYPE]
+    wb_sels=st.pills('Reports to update',hilton_workbooks,selection_mode='multi',default=hilton_default_workbooks,key=ui_key+'hil_wb') or []
+    hil_forecast_months_out=0
+    if 'Forecast' in wb_sels:
+        with st.popover('Report options'):
+            hil_forecast_months_out=st.number_input('Future forecast months',min_value=0,max_value=12,value=1,step=1,key=ui_key+'hil_fcst_months_out',help='0 updates this month only.')
+    wash_files={name:st.file_uploader('Group Wash · '+name,type=['xlsx'],key=ui_key+f'hil_wash_{fid}')}
+    hilton_manual_mtd={}
     if 'ROB' in wb_sels:
-        for name, _ in selected:
-            m = hilton_manual_mtd.get(name) or {}
-            required = [m.get('total_rooms'), m.get('total_revenue'), m.get('group_rooms'), m.get('group_revenue')]
-            if m.get('permanent_enabled'):
-                required.extend([m.get('permanent_rooms'), m.get('permanent_revenue')])
-            if any((v is None for v in required)):
-                missing_daily.append(name)
-    if missing_daily:
-        st.info(f"Enter the Daily T-2 totals before previewing the current-month ROB for: {', '.join(missing_daily)}")
-        return
-    source_fingerprint = _weekly_upload_fingerprint({'snapshot_policy':'drive_revision_v1','as_of': hilton_as_of, 'hotel': selected, 'srp': srp_file, 'wash': wash_files, 'workbooks': wb_sels, 'forecast_months': hil_forecast_months_out, 'manual': hilton_manual_mtd})
-    if st.session_state.get(ui_key + 'hil_preview_fingerprint') != source_fingerprint:
-        st.session_state.pop(ui_key + 'hil_jobs', None)
-        st.session_state.pop(ui_key + 'hil_problems', None)
-    if batch_apply and (not st.session_state.get(ui_key + 'hil_jobs')):
-        st.info('This hotel was not saved: prepare a current preview for these uploads and Daily totals first.')
-    if st.button('Preview changes', key=ui_key + 'hil_preview', type='primary') or batch_preview:
+        prior_asof=st.session_state.get(ui_key+'daily_entry_asof')
+        daily_suffixes=('total_rooms','total_revenue','group_rooms','group_revenue','perm_rooms','perm_revenue')
+        if valid_srp:
+            if prior_asof is not None and prior_asof!=hilton_as_of:
+                for suffix in daily_suffixes:st.session_state.pop(ui_key+f'hil_daily_{suffix}_{fid}',None)
+                st.caption('The SRP date changed. Enter Daily actuals for the new cutoff.')
+            st.session_state[ui_key+'daily_entry_asof']=hilton_as_of
+        t2=hilton_as_of-datetime.timedelta(days=2)
+        st.markdown(f'**Daily actuals through {t2:%b %d, %Y} (T−2)**' if valid_srp else '**Daily actuals · upload SRP to establish the cutoff**')
+        vals={}
+        def daily_input(label,suffix,money=False):
+            kwargs={'min_value':0.0,'value':None,'step':100.0 if money else 1.0,'key':ui_key+f'hil_daily_{suffix}_{fid}','disabled':not valid_srp}
+            if money:kwargs['format']='%.2f'
+            return st.number_input(label,**kwargs)
+        c1,c2=st.columns(2)
+        with c1:vals['total_rooms']=daily_input('Total room nights','total_rooms')
+        with c2:vals['total_revenue']=daily_input('Total revenue','total_revenue',True)
+        c1,c2=st.columns(2)
+        with c1:vals['group_rooms']=daily_input('Group room nights','group_rooms')
+        with c2:vals['group_revenue']=daily_input('Group revenue','group_revenue',True)
+        permanent_enabled=_hilton_has_permanent_rooms(name)
+        vals['permanent_rooms']=vals['permanent_revenue']=None
+        if permanent_enabled:
+            c1,c2=st.columns(2)
+            with c1:vals['permanent_rooms']=daily_input('Permanent room nights','perm_rooms')
+            with c2:vals['permanent_revenue']=daily_input('Permanent revenue','perm_revenue',True)
+        hilton_manual_mtd[name]={**vals,'permanent_enabled':permanent_enabled,'through':t2}
+    codes={n:_match_inncode(n,srp) for n,_ in selected} if valid_srp else {}
+    if codes.get(name):st.caption('Matched SRP property: '+codes[name])
+    needs=[]
+    if not fid:needs.append('Drive folder')
+    if not wb_sels:needs.append('select reports')
+    if not valid_srp:needs.append('valid shared SRP')
+    elif not codes.get(name):needs.append('this hotel is not in the shared SRP')
+    if not wash_files[name]:needs.append('Group Wash')
+    if 'ROB' in wb_sels:
+        manual=hilton_manual_mtd[name]
+        required=[manual.get(k) for k in ('total_rooms','total_revenue','group_rooms','group_revenue')]
+        if manual['permanent_enabled']:required.extend([manual['permanent_rooms'],manual['permanent_revenue']])
+        if any(v is None for v in required):needs.append('Daily T−2 totals')
+    ready=not needs
+    source_fingerprint=_weekly_upload_fingerprint({'snapshot_policy':'drive_revision_v1','as_of':hilton_as_of,'hotel':selected,'srp':srp_file,'wash':wash_files,'workbooks':wb_sels,'forecast_months':hil_forecast_months_out,'manual':hilton_manual_mtd})
+    if st.session_state.get(ui_key+'hil_preview_fingerprint')!=source_fingerprint:
+        for suffix in ('hil_jobs','hil_problems'):st.session_state.pop(ui_key+suffix,None)
+
+    def prepare_current_preview():
+        if not ready:raise ValueError('Complete the shared SRP, Group Wash and required Daily entries first.')
+        st.session_state.pop(ui_key+'hil_jobs',None)
+        for upload in wash_files.values():
+            if upload is not None:upload.seek(0)
         svc = get_drive_service()
         future_forecast_months = [_month_offset(hilton_as_of, offset) for offset in range(1, int(hil_forecast_months_out or 0) + 1)]
         jobs, problems = ([], [])
@@ -27566,33 +27723,28 @@ def _render_hilton_weekly_property(hotels, shared_srp_file, shared_srp_context=N
         st.session_state[ui_key + 'hil_jobs'] = jobs
         st.session_state[ui_key + 'hil_preview_fingerprint'] = source_fingerprint
         st.session_state[ui_key + 'hil_problems'] = problems
-    jobs = st.session_state.get(ui_key + 'hil_jobs') or []
-    for msg in st.session_state.get(ui_key + 'hil_problems') or []:
-        st.warning(msg)
-    _hilton_missing_rob = bool('ROB' in wb_sels and any(('— ROB:' in str(msg) and ('not found' in str(msg).lower() or 'could not find' in str(msg).lower() or 'cannot be opened' in str(msg).lower()) for msg in st.session_state.get(ui_key + 'hil_problems') or [])))
-    if _hilton_missing_rob:
-        st.error('Hilton preview is incomplete: at least one selected ROB was not located. Do not apply a Forecast-only partial batch. Correct the Drive lookup or run Set Up New ROB, then preview again.')
-    _render_undo_bar(ui_key + 'hil_undo')
-    if not jobs:
-        return
-    for job in jobs:
-        st.divider()
-        st.subheader(job['key'] + f" — {job['sheet']}")
-        st.caption(job['file_name'] + job.get('note', ''))
-        _show_ihg_plan(job['changes'])
-    st.divider()
-    total = sum((len([c for c in j['changes'] if not c['skip_reason']]) for j in jobs))
-    st.write(f'**{total} cells across {len(jobs)} workbook(s).** Applying writes to Drive and marks each tab done (green).')
-    if st.button('Confirm and apply to Drive', key=ui_key + 'hil_apply', type='primary', disabled=_hilton_missing_rob) or (batch_apply and (not _hilton_missing_rob)):
-        saved, errors = _weekly_apply_hilton_jobs(get_drive_service(), jobs, ui_key + 'hil_undo')
-        for s in saved:
-            st.success(f'Saved {s}')
-        for e in errors:
-            st.error(e)
-        if saved:
-            st.session_state.pop(ui_key + 'hil_jobs', None)
-            if not batch_apply:
-                st.rerun()
+        if not jobs:raise ValueError('; '.join(problems) or 'No workbook updates could be prepared.')
+        return jobs
+
+    jobs=st.session_state.get(ui_key+'hil_jobs') or []
+    problems=st.session_state.get(ui_key+'hil_problems') or []
+    attempted=st.session_state.get(ui_key+'hil_preview_fingerprint')==source_fingerprint
+    labels=[job['key'].split(' — ',1)[-1] for job in jobs]
+    expected=[f'Forecast ({hilton_as_of:%b %Y})' if label=='Forecast' else label for label in wb_sels]
+    if 'Forecast' in wb_sels:expected.extend(f'Forecast ({_month_offset(hilton_as_of,offset):%b %Y})' for offset in range(1,int(hil_forecast_months_out or 0)+1))
+    missing_reports=[label for label in expected if label not in labels] if attempted else []
+    blocked=bool(attempted and 'ROB' in wb_sels and 'ROB' not in labels)
+
+    def save_current_preview():
+        if st.session_state.get(ui_key+'hil_preview_fingerprint')!=source_fingerprint:raise ValueError('The uploads or Daily entries changed. Preview again before saving.')
+        current=st.session_state.get(ui_key+'hil_jobs') or []
+        if not current or blocked or not ready:raise ValueError('Prepare a complete current preview before saving.')
+        return _weekly_apply_hilton_jobs(get_drive_service(),current,ui_key+'hil_undo')
+
+    return {'hotel':name,'ui_key':ui_key,'ready':ready,'needs':', '.join(needs),'jobs':jobs,'problems':problems,
+            'fingerprint':source_fingerprint,'current':bool(jobs) and attempted and ready,'blocked':blocked,
+            'missing_reports':missing_reports,'prepare':prepare_current_preview,'save':save_current_preview,
+            'undo_available':bool(st.session_state.get(ui_key+'hil_undo'))}
 
 
 
@@ -29728,11 +29880,10 @@ with tab_weekly:
     # Portfolio-wide Strategy historical validation/repair. This is deliberately
     # separate from the normal weekly update so an audit can be run read-only
     # before any workbook is touched.
-    render_strategy_historical_audit(all_discovered)
-
     # Each portfolio's data arrives in a different export, so they get their own
     # tab rather than sharing one hotel list.
     portfolio = st.radio("Portfolio", PORTFOLIOS, horizontal=True, key="drive_portfolio")
+    if portfolio not in ('Stay In Touch','Hilton'):render_strategy_historical_audit(all_discovered)
 
     if portfolio == "Best Western":
         render_best_western_monthly_setup()
@@ -29763,7 +29914,7 @@ with tab_weekly:
         render_ihg_update(hotels)
         st.stop()
 
-    _render_snt_weekly_update(hotels,allowed_wbs,preview_mode=test_mode)
+    _render_snt_weekly_update(hotels,allowed_wbs,discovered_hotels=all_discovered)
 
 
 
