@@ -10293,7 +10293,7 @@ def _hilton_january_historical_sources(service,hotel_name,target_month,uploaded=
     return sources
 
 
-def _hilton_initialize_january_rob(destination,previous,previous_formulas,target_month,completed_week,historical_sources):
+def _hilton_initialize_january_rob(destination,previous,previous_formulas,target_month,completed_week,historical_sources, preserve_master_budget=False, require_weekly_continuity=False):
     """Start the new reporting year from its December next-year track, never December actuals."""
     if target_month.month!=1:raise ValueError('January rollover requires a January target.')
     if _rob_tracking_year(previous)!=target_month.year:raise ValueError('December source does not track the new reporting year.')
@@ -10303,6 +10303,8 @@ def _hilton_initialize_january_rob(destination,previous,previous_formulas,target
     mapping,notes=_rob_build_date_first_stly_map(destination,previous,target_month,historical_sources,
                        previous_week=completed_week,strict_chronological=True)
     if 'wk one' not in mapping:raise ValueError('No unused January historical snapshot follows the December comparison.')
+    if require_weekly_continuity:
+        _snt_check_weekly_history(previous, completed_week, mapping)
     for name in ROB_SHEETS:
         if name not in destination.sheetnames:continue
         dst=destination[name];blocks=rob_month_blocks(dst);dst['E4']=None
@@ -10341,7 +10343,8 @@ def _hilton_initialize_january_rob(destination,previous,previous_formulas,target
         if name=='wk one':_rob_copy_week_one_stly_perm_npu(historical,dst)
     # Budget values, formulas, blanks and styles come from the 2027-track
     # December workbook; no 2026-track budget cells are consulted.
-    _rob_restore_master_budget(previous_formulas,destination)
+    if not preserve_master_budget:
+        _rob_restore_master_budget(previous_formulas,destination)
     error=_fill_rob_prev_table(destination['wk one'],previous,previous_formulas,target_month,
                tracked_year=target_month.year,prefer_asof_marker=True,source_week_override=completed_week)
     if error:raise ValueError(error)
@@ -10356,7 +10359,132 @@ def _hilton_initialize_january_rob(destination,previous,previous_formulas,target
             'Prior-year comparisons use separate dated January historical snapshots; future current-year weeks remain blank.']+notes
 
 
-def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: datetime.date, progress_callback=None, hilton_mode=False, snt_mode=False, normal_historical_upload=None):
+def _snt_blank_setup_default(hotel_name, target_month):
+    """Confirmed first January setup gap; other hotels require an explicit opt-in."""
+    compact = re.sub(r'[^A-Z0-9]', '', str(hotel_name or '').upper())
+    return 'FOXBERRY' in compact and (target_month.year, target_month.month) == (2027, 1)
+
+
+def _snt_previous_setup_rob(service, hotel_id, hotel_name, target_month):
+    """January opens from December's new-year track, not December actuals."""
+    previous = (target_month - datetime.timedelta(days=1)).replace(day=1)
+    if target_month.month == 1:
+        return resolve_next_year_rob_workbook(
+            service, hotel_id, hotel_name, report_month=previous,
+            tracked_year=target_month.year)
+    return _resolve_snt_normal_rob(service, hotel_id, hotel_name, previous)
+
+
+def _snt_setup_completed_week(workbook, target_month):
+    # A December new-year track has January OTB, not December closing actuals.
+    if _rob_tracking_year(workbook) != target_month.year:
+        return None
+    if target_month.month == 1:
+        return _hilton_opening_setup_week(workbook, target_month)
+    return _snt_previous_month_completed_week(workbook, target_month)
+
+
+def _snt_initialize_blank_setup(destination, previous, previous_formulas, target_month):
+    """Explicit new-property fallback: no fabricated history or inherited master inputs."""
+    completed = _snt_setup_completed_week(previous, target_month)
+    source = previous[completed] if completed else None
+    source_blocks = rob_month_blocks(source) if source is not None else {}
+    _set_rob_year_headers(destination, target_month.year)
+    _rob_clear_new_property_history(destination)
+    for name in ROB_SHEETS:
+        if name not in destination.sheetnames:
+            continue
+        ws = destination[name]
+        ws['E4'] = None
+        for mi, labels in rob_month_blocks(ws).items():
+            for metric in _ROB_BASE_METRIC_LABELS:
+                row = labels.get(metric)
+                if not row:
+                    continue
+                _rob_set_value(ws, row, 5, None)
+                if name == 'wk one' and source is not None:
+                    sr = source_blocks.get(mi, {}).get(metric)
+                    value = source.cell(sr, 5).value if sr else None
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        _rob_set_value(ws, row, 5, value)
+            for metric in _ROB_SECONDARY_METRIC_LABELS:
+                row = labels.get(metric)
+                if row:
+                    _rob_set_value(ws, row, 7, None)
+                    if name == 'wk one' and source is not None:
+                        sr = source_blocks.get(mi, {}).get(metric)
+                        value = source.cell(sr, 7).value if sr else None
+                        if isinstance(value, (int, float)) and not isinstance(value, bool):
+                            _rob_set_value(ws, row, 7, value)
+    first = destination['wk one']
+    # Clear the master's hidden pickup baseline, never its I/J budgets.
+    for row in first.iter_rows(min_row=1, max_row=min(first.max_row, 80)):
+        heading = next((cell for cell in row if 'week 1 previous' in str(cell.value or '').lower()
+                        or ('calculation only' in str(cell.value or '').lower()
+                            and 'week' in str(cell.value or '').lower())), None)
+        if heading is None:
+            continue
+        for cells in first.iter_rows(min_row=heading.row + 1,
+                                    max_row=min(first.max_row, heading.row + 40),
+                                    min_col=max(1, heading.column - 5),
+                                    max_col=min(first.max_column, heading.column + 7)):
+            label = next((cell for cell in cells if str(cell.value or '').strip().lower()
+                          in ('jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec')), None)
+            if label is not None:
+                for column in range(label.column + 1, label.column + 5):
+                    _rob_set_value(first, label.row, column, None)
+        break
+    if source is not None:
+        error = _fill_rob_prev_table(first, previous, previous_formulas, target_month,
+            tracked_year=target_month.year, prefer_asof_marker=True, source_week_override=completed)
+        if error:
+            raise ValueError(error)
+    _rob_finalize_month_date_chains(destination)
+    return ('Explicit blank-source setup: historical comparisons remain blank; '
+            + ('verified prior OTB carried into WK1. ' if source is not None
+               else 'current-year inputs and previous-week baseline remain blank. ')
+            + 'Master budgets retained; no historical figures or reporting dates invented.')
+
+
+def _snt_january_history_sources(service, hotel_id, hotel_name, target_month):
+    """Separate normal-year snapshots from the December opening-OTB source."""
+    sources = []
+    for offset in (0, 1, 2):
+        month = _month_offset(target_month.replace(year=target_month.year - 1), offset)
+        result, error = _resolve_snt_normal_rob(service, hotel_id, hotel_name, month)
+        if not result:
+            if offset == 0:
+                raise ValueError(f'January historical ROB unavailable: {error}')
+            continue
+        cached = _get_openpyxl_workbook_cached(service, result[0], data_only=True)
+        formulas = _get_openpyxl_workbook_cached(service, result[0], data_only=False)
+        # Cached access is shared; repair only a private formula-preserving copy.
+        buffer = io.BytesIO()
+        formulas.save(buffer)
+        formulas = openpyxl.load_workbook(io.BytesIO(buffer.getvalue()), data_only=False)
+        _rob_restore_cached_history_dates(formulas, cached)
+        ok, reason = _snt_validate_historical_rob(formulas, month)
+        if not ok:
+            raise ValueError(f'{result[1]}: {reason}')
+        sources.append((result[1], formulas))
+    return sources
+
+
+def _snt_check_weekly_history(previous, completed_week, mapping):
+    """Do not silently jump over an absent weekly historical snapshot."""
+    if 'wk one' not in mapping:
+        raise ValueError('No unused January historical snapshot follows the December comparison.')
+    anchor = _rob_valid_date(previous[completed_week]['D4'].value)
+    for name, snapshot in mapping.items():
+        if anchor is not None and (snapshot['date'] - anchor).days > 7:
+            raise ValueError(
+                f'Historical weekly gap before {name}: {anchor:%m/%d/%Y} to '
+                f'{snapshot["date"]:%m/%d/%Y}. Verify the normal January '
+                'historical ROB and its missing weekly dates; no snapshots were invented.')
+        anchor = snapshot['date']
+
+
+def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: datetime.date, progress_callback=None, hilton_mode=False, snt_mode=False, normal_historical_upload=None, allow_missing_snt_sources=None):
     """Full ROB new-month setup.
     Returns (new_file_name, error_or_warn_str, new_file_id, original_bytes).
     `original_bytes` is the file's content exactly as it was before this
@@ -10367,6 +10495,13 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
     _emit_rob_setup_progress(progress_callback, 0.03, "Locating Revenue Reports folder...")
     year_kw  = str(target_month.year)
     month_kw = target_month.strftime("%b%Y").upper()
+
+    allow_missing_snt_sources = (
+        _snt_blank_setup_default(hotel_name, target_month)
+        if allow_missing_snt_sources is None else bool(allow_missing_snt_sources)
+    )
+    _snt_missing_sources = []
+    _snt_january_sources = None
 
     # Confirmed Hilton roots: find the existing target workbook FIRST, before
     # any copying, using the exact same discovery rule as weekly preview.
@@ -10496,9 +10631,14 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
         _required = (("previous-month", _prev_month), ("historical", _ly_month))
         _preflight_problems = []
         for _role, _month in _required:
-            _resolved, _problem = _resolve_snt_normal_rob(
-                service, hotel_id, hotel_name, _month
+            _resolved, _problem = (
+                _snt_previous_setup_rob(service, hotel_id, hotel_name, target_month)
+                if _role == "previous-month" else
+                _resolve_snt_normal_rob(service, hotel_id, hotel_name, _month)
             )
+            if not _resolved and allow_missing_snt_sources:
+                _snt_missing_sources.append(f"{_role} {_month:%b %Y}: {_problem}")
+                continue
             if not _resolved:
                 _preflight_problems.append(
                     f"{_role} {_month:%b %Y} ROB not found: {_problem}"
@@ -10509,13 +10649,14 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
                     service, _resolved[0], data_only=(_role == "previous-month")
                 )
                 if _role == "previous-month":
-                    _completed = _snt_previous_month_completed_week(_source_wb, target_month)
+                    _completed = _snt_setup_completed_week(_source_wb, target_month)
                     if _completed is None:
                         _preflight_problems.append(
                             f"previous-month {_month:%b %Y} ROB has no completed week"
                         )
                     else:
-                        _labels = rob_month_blocks(_source_wb[_completed]).get(_month.month - 1, {})
+                        _baseline_month = 0 if target_month.month == 1 else _month.month - 1
+                        _labels = rob_month_blocks(_source_wb[_completed]).get(_baseline_month, {})
                         _rev = _labels.get("revenue")
                         _value = (_source_wb[_completed].cell(_rev, 5).value if _rev else None)
                         if not isinstance(_value, (int, float)) or isinstance(_value, bool):
@@ -10539,6 +10680,18 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
                 _preflight_problems.append(
                     f"{_role} {_month:%b %Y} ROB could not be opened: {_exc}"
                 )
+        if target_month.month == 1 and not _preflight_problems and not _snt_missing_sources:
+            try:
+                _opening_result, _ = _snt_previous_setup_rob(service, hotel_id, hotel_name, target_month)
+                _opening_wb = _get_openpyxl_workbook_cached(service, _opening_result[0], data_only=True)
+                _opening_week = _snt_setup_completed_week(_opening_wb, target_month)
+                _snt_january_sources = _snt_january_history_sources(service, hotel_id, hotel_name, target_month)
+                _opening_map, _ = _rob_build_date_first_stly_map(
+                    _opening_wb, _opening_wb, target_month, _snt_january_sources,
+                    previous_week=_opening_week, strict_chronological=True)
+                _snt_check_weekly_history(_opening_wb, _opening_week, _opening_map)
+            except Exception as _exc:
+                _preflight_problems.append(str(_exc))
         if _preflight_problems:
             return (
                 None,
@@ -10682,7 +10835,7 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
     _emit_rob_setup_progress(progress_callback, 0.32, "Loading previous-month ROB...")
     prev_month_dt = (target_month - datetime.timedelta(days=1)).replace(day=1)
     prev_result, prev_err = (
-        _resolve_snt_normal_rob(service, hotel_id, hotel_name, prev_month_dt)
+        _snt_previous_setup_rob(service, hotel_id, hotel_name, target_month)
         if snt_mode and not hilton_mode else
         (_hilton_previous_setup_rob(service,hotel_id,hotel_name,target_month) if hilton_mode else
          _resolve_drive_workbook_session_cached(service, hotel_id, hotel_name, "ROB", prev_month_dt))
@@ -10727,6 +10880,38 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
                     f"source {prev_result[1] if prev_result else '(unresolved)'} has "
                     f"E3={_prev_year!r}; normal {target_month.year} ROB must use "
                     f"E3={target_month.year}. No upload performed.", None, None)
+
+    if snt_mode and not hilton_mode and (target_month.month == 1 or _snt_missing_sources):
+        # Never reset a live monthly workbook during opening setup.
+        if _snt_live_wk1 or _snt_live_other_weeks:
+            return (new_file_name, 'Existing SNT ROB has live weekly data. No changes uploaded; use weekly update.',
+                    new_file_id, new_wb_bytes)
+        try:
+            if _snt_missing_sources:
+                warnings.append(_snt_initialize_blank_setup(new_wb, prev_wb, prev_wb_formulas, target_month))
+                warnings.append('Unavailable sources: ' + '; '.join(_snt_missing_sources))
+            else:
+                completed = _snt_setup_completed_week(prev_wb, target_month)
+                if completed is None:
+                    raise ValueError('December new-year-track ROB has no dated January OTB snapshot.')
+                history = (_snt_january_sources if _snt_january_sources is not None else
+                           _snt_january_history_sources(service, hotel_id, hotel_name, target_month))
+                warnings.extend(_hilton_initialize_january_rob(
+                    new_wb, prev_wb, prev_wb_formulas, target_month, completed, history,
+                    preserve_master_budget=True, require_weekly_continuity=True))
+            strip_tables(new_wb)
+            out = io.BytesIO()
+            new_wb.save(out)
+            check = openpyxl.load_workbook(io.BytesIO(out.getvalue()), data_only=False)
+            if _rob_tracking_year(check) != target_month.year:
+                raise ValueError('Saved SNT workbook has an incorrect tracked year.')
+            if any(check[name]['E4'].value is not None for name in ROB_SHEETS if name in check.sheetnames):
+                raise ValueError('Unreported SNT week retained a reporting date.')
+            drive_upload(service, new_file_id, out.getvalue(), new_file_name)
+            _emit_rob_setup_progress(progress_callback, 1.0, 'SNT opening ROB setup complete.')
+            return new_file_name, '; '.join(warnings), new_file_id, new_wb_bytes
+        except Exception as exc:
+            return None, f'SNT opening setup not uploaded: {exc}', None, None
 
     if not is_fresh_copy and not (hilton_mode and target_month.month==1):
         try:
@@ -27869,7 +28054,7 @@ def _snt_setup_strategy_month(service,hotel_name,hotel_id,report_month,closed=Fa
     return {'file_id':file_id,'file_name':file_name,'bytes':raw,'details':f'{written:,} cells prepared across the week tabs. '+' '.join(notices)}
 
 
-def _run_snt_monthly_setup(service,hotels,report_month,reports,closed_by_hotel,progress=None):
+def _run_snt_monthly_setup(service,hotels,report_month,reports,closed_by_hotel,progress=None,blank_sources_by_hotel=None):
     results=[];total=max(1,len(hotels)*len(reports));done=0
     for hotel_name,hotel_id in hotels:
         ui_key='weekly_snt_'+hashlib.sha256((hotel_name+'|'+str(hotel_id or '')).encode()).hexdigest()[:16]+'_'
@@ -27880,7 +28065,8 @@ def _run_snt_monthly_setup(service,hotels,report_month,reports,closed_by_hotel,p
                 if report=='ROB':
                     def report_progress(value,message):
                         if progress:progress((done+max(0,min(1,float(value))))/total,hotel_name+': '+message)
-                    name,error,fid,original=setup_new_rob_month(service,hotel_id,hotel_name,report_month,progress_callback=report_progress,snt_mode=True)
+                    name,error,fid,original=setup_new_rob_month(service,hotel_id,hotel_name,report_month,progress_callback=report_progress,snt_mode=True,
+                        allow_missing_snt_sources=(blank_sources_by_hotel or {}).get(hotel_name))
                     if not name or not fid:raise ValueError(error or 'ROB setup did not return a destination workbook.')
                     row.update({'Status':'Ready','File':name,'Details':error or ''})
                     if original is not None:st.session_state[ui_key+'setup_undo_rob']={'file_id':fid,'file_name':name,'bytes':original}
@@ -27909,11 +28095,20 @@ def _render_snt_month_setup(hotels):
         cols=st.columns(min(3,len(names)))
         for i,name in enumerate(names):
             with cols[i%len(cols)]:closed[name]=st.checkbox(name,key='snt_maintenance_closed_'+str(by_name[name] or hashlib.sha256(name.encode()).hexdigest()[:16]))
+    blank_sources = {}
+    if names and 'ROB' in reports:
+        with st.expander('New properties without prior ROB sources'):
+            st.caption('Use only when prior ROBs do not exist. Missing history and opening inputs stay blank; master budgets are retained.')
+            for name in names:
+                blank_sources[name] = st.checkbox(
+                    name + ' — allow blank setup if required ROB sources are missing',
+                    value=_snt_blank_setup_default(name, month),
+                    key='snt_blank_sources_' + str(by_name[name]) + '_' + month.strftime('%Y%m'))
     if st.button('Set up selected hotels',key='snt_maintenance_setup_run',type='primary',use_container_width=True,disabled=not names or not reports):
         bar=st.progress(0.0)
         try:
             rows=_run_snt_monthly_setup(get_drive_service(),[(name,by_name[name]) for name in names],month,reports,closed,
-                progress=lambda value,message:bar.progress(value,text=message))
+                progress=lambda value,message:bar.progress(value,text=message), blank_sources_by_hotel=blank_sources)
             st.session_state['snt_maintenance_setup_results']=rows
         except Exception as exc:st.error('Monthly setup could not start: '+str(exc))
         finally:bar.empty()
