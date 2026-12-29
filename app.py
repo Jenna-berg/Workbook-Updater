@@ -362,8 +362,8 @@ def parse_srp_activity(file_like):
     'months' is {(year, month): {seg: [nights, revenue]}} and 'days' the same
     keyed by occupancy date. seg is 'TOT', 'GRP', 'PRM' or 'TRN' (transient =
     everything that is neither group nor permanent). Only TRN is ultimately
-    used, since group and permanent come from the Wash report, but the rest is
-    kept for reconciliation display.
+    used for transient analysis. TOT supplies the hotel total; PRM also supplies
+    booked permanent revenue after permanent-hotel nights reconcile with Wash.
 
     The ROB wants months and the Forecast wants days. Both views are built in
     the same pass over the same stays, so the two workbooks cannot end up
@@ -1326,6 +1326,8 @@ def build_hilton_rob_plan(
     wash_days=None,
     wk1_ws=None,
     manual_mtd=None,
+    hotel_name=None,
+    srp_days=None,
 ):
     """ROB changes for one Hilton hotel from the two Hilton exports.
 
@@ -1335,7 +1337,8 @@ def build_hilton_rob_plan(
     Each figure comes from the report that measures it best:
 
       total (col E)    SRP's own TOT — every room on the books
-      group/perm (E)   the Wash report's Pick Up
+      group/perm (E)   the Wash report's Pick Up; configured permanent-room
+                       hotels use booked SRP revenue after rooms reconcile
       not p/u (col G)  the Wash report's Available Block
 
     The total used to be assembled as SRP transient + Wash pick-up, which
@@ -1375,6 +1378,8 @@ def build_hilton_rob_plan(
     }
 
     wk1_blocks = rob_month_blocks(wk1_ws) if wk1_ws is not None else {}
+    permanent_codes = {str(code).upper() for label,code in HILTON_INNCODES.items() if _hilton_has_permanent_rooms(label)}
+    reconcile_perm = _hilton_has_permanent_rooms(hotel_name) or str(hotel_name or '').upper() in permanent_codes
 
     def put(row, col, label, value, month):
         if row is None or value is None:
@@ -1473,6 +1478,7 @@ def build_hilton_rob_plan(
 
         g = dict(wash.get("GRP") or {})
         p = dict(wash.get("PRM") or {})
+        perm_revenue_verified = True
 
         # Current-month Group/Permanent follows the same T-2 reconciliation as
         # the hotel total: manual Daily actuals through T-2 + live Group Wash
@@ -1489,7 +1495,9 @@ def build_hilton_rob_plan(
                 (as_of.replace(day=28) + datetime.timedelta(days=4)).replace(day=1)
                 - datetime.timedelta(days=1)
             )
-            live_start = as_of - datetime.timedelta(days=1)
+            # On the first of a month, T-1 belongs to the prior month and
+            # must not leak into this month's Group/Permanent totals.
+            live_start = max(as_of.replace(day=1), as_of - datetime.timedelta(days=1))
 
             def _wash_tail(seg):
                 pu_rooms = 0.0
@@ -1518,6 +1526,36 @@ def build_hilton_rob_plan(
                 p["pu_rev"] = (
                     safe_float(manual_mtd.get("permanent_revenue")) or 0.0
                 ) + perm_tail_rev
+
+        if reconcile_perm:
+            # Northbrook's Wash rate can differ from actual reserved rates:
+            # the supplied Jan 2027 Wash priced 400 picked-up rooms at $56.25,
+            # while their SRP reservations were $71.43. Never infer a rate
+            # from last week or hardcode a contract amount.
+            current_perm_tail = (tracked_year == as_of.year and month == as_of.month
+                                 and manual_mtd and manual_mtd.get('permanent_enabled')
+                                 and wash_days is not None)
+            if current_perm_tail:
+                booked_rooms = booked_revenue = 0.0
+                if srp_days is not None:
+                    day = live_start
+                    while day <= month_end:
+                        rooms, revenue = _srp_seg((srp_days or {}).get(day) or {}, 'PRM')
+                        booked_rooms += rooms;booked_revenue += revenue
+                        day += datetime.timedelta(days=1)
+                expected_rooms = perm_tail_rooms
+                perm_revenue_verified = srp_days is not None and abs(booked_rooms - expected_rooms) < 0.0001
+                revenue = (safe_float(manual_mtd.get('permanent_revenue')) or 0.0) + booked_revenue
+            else:
+                booked_rooms, revenue = _srp_seg(srp, 'PRM')
+                expected_rooms = safe_float(p.get('pu_rooms')) or 0.0
+                perm_revenue_verified = abs(booked_rooms - expected_rooms) < 0.0001
+            if perm_revenue_verified:
+                if abs(revenue - (safe_float(p.get('pu_rev')) or 0.0)) > 0.005:
+                    warns.append(f'{datetime.date(tracked_year, month, 1):%B}: permanent revenue uses booked SRP room revenue after permanent room nights reconcile with Group Wash. Group Wash block-rate revenue differs from the reservations.')
+                p['pu_rev'] = revenue
+            else:
+                warns.append(f'{datetime.date(tracked_year, month, 1):%B}: permanent inputs were left unchanged because booked permanent nights ({booked_rooms:,.0f}) do not reconcile with Group Wash ({expected_rooms:,.0f}) or daily SRP detail is unavailable. Check both exports before saving this month’s permanent figures.')
 
         # Zero is a real ROB value, not "missing data". A month with no rooms
         # on the books must still write 0 to Rooms and Revenue so the workbook
@@ -1586,8 +1624,9 @@ def build_hilton_rob_plan(
         put(L("group rms sold"), 7, "Group not p/u rms", int(round(g.get("av_rooms", 0.0))), month)
         put(L("group rm rev"),   7, "Group not p/u rev", round(g.get("av_rev", 0.0), 2), month)
         if L("perm rms sold"):
-            put(L("perm rms sold"), 5, "Perm Rms Sold", int(round(p.get("pu_rooms", 0.0))), month)
-            put(L("perm rm rev"),   5, "Perm Rm Rev",   round(p.get("pu_rev", 0.0), 2), month)
+            if perm_revenue_verified:
+                put(L("perm rms sold"), 5, "Perm Rms Sold", int(round(p.get("pu_rooms", 0.0))), month)
+                put(L("perm rm rev"),   5, "Perm Rm Rev",   round(p.get("pu_rev", 0.0), 2), month)
             put(L("perm rms sold"), 7, "Perm not p/u rms", int(round(p.get("av_rooms", 0.0))), month)
             put(L("perm rm rev"),   7, "Perm not p/u rev", round(p.get("av_rev", 0.0), 2), month)
     return changes, warns
@@ -3580,6 +3619,7 @@ def _strategy_audit_targets(discovered_hotels):
     # Best Western has monthly Strategy setup even though it is not part of the
     # operational portfolio discovery map.
     for hotel_name, hotel_id in BEST_WESTERN_MONTHLY_HOTELS.items():
+        if not _reporting_hotel_active(hotel_name):continue
         targets.append((hotel_name.title(), hotel_id, "Best Western"))
 
     # De-duplicate by hotel label while preserving the declared portfolio order.
@@ -5573,7 +5613,7 @@ def _extract_hotel_name_from_rev_folder(name):
 
 
 @st.cache_data(ttl=300)
-def get_hotels_from_drive():
+def _get_hotels_from_drive_cached():
     """Return one Drive target per known hotel.
 
     Drive discovery is intentionally done in two cheap stages:
@@ -5690,6 +5730,13 @@ def get_hotels_from_drive():
 
     except Exception:
         return []
+
+
+def get_hotels_from_drive():
+    return [(name,fid) for name,fid in _get_hotels_from_drive_cached() if _reporting_hotel_active(name)]
+
+
+get_hotels_from_drive.clear = _get_hotels_from_drive_cached.clear
 
 
 # Sandbox copies live alongside the real folders — 'LONG BEACH - TEST' next to
@@ -14968,7 +15015,7 @@ def _render_annual_rob_audit():
     if st.button('Load hotels for checks',key='annual_audit_load'):
         hotels=get_hotels_from_drive()
         st.session_state['annual_2027_hotels_v2']={folder_id:name for name,folder_id in hotels if folder_id and _annual_active_hotel(name)}
-    hotels=st.session_state.get('annual_2027_hotels_v2',{})
+    hotels={key:name for key,name in st.session_state.get('annual_2027_hotels_v2',{}).items() if _annual_active_hotel(name)}
     if not hotels:
         st.info('Load hotels here or on Folders & masters to start.');return
     if st.button('Load / refresh saved checklists from Drive',key='annual_checklist_refresh'):
@@ -17320,7 +17367,7 @@ def _annual_seed_ancillary_templates(service, hotel, folder, execute=False):
 
 
 def _annual_active_hotel(name):
-    return not bool(re.search(r'\bMACON\b', str(name or ''), re.I))
+    return _reporting_hotel_active(name) and not bool(re.search(r'\bMACON\b', str(name or ''), re.I))
 
 
 def _annual_is_year_folder(info, year):
@@ -26091,6 +26138,8 @@ def build_ooo_monthly_totals(wb, year, month, sheet_names):
             if prop is None or str(prop).strip() == "":
                 break
             prop = str(prop).strip()
+            if not _reporting_hotel_active(prop):
+                continue
             try:
                 val = float(values[7]) if values[7] is not None else 0.0
             except (TypeError, ValueError):
@@ -26542,6 +26591,157 @@ def _save_users(service, file_id, users):
     drive_upload(service, file_id, payload, USERS_FILE_NAME)
 
 
+# Reporting membership is stored separately from hotel workbooks and accounts.
+_HOTEL_REGISTRY_FILE = 'reporting_hotels.json'
+_HOTEL_REGISTRY_DEFAULT = {'version':1,'inactive':[{'label':'Wolfeboro','aliases':['Wolfeboro','The Wolfeboro Inn','Wolfeboro Inn']}]}
+
+
+def _reporting_hotel_token(name):
+    return re.sub(r'[^a-z0-9]','',str(name or '').lower())
+
+
+def _reporting_hotel_active(name):
+    token=_reporting_hotel_token(name)
+    data=st.session_state.get('_hotel_registry_data',_HOTEL_REGISTRY_DEFAULT)
+    for record in data['inactive']:
+        if any(alias and alias in token for alias in (_reporting_hotel_token(value) for value in [record['label']]+record['aliases'])):return False
+    return True
+
+
+def _reporting_hotel_catalog():
+    catalog={}
+    def add(label,aliases=()):
+        key=_reporting_hotel_token(label)
+        record=catalog.setdefault(key,{'label':label,'aliases':[]})
+        for alias in [label]+list(aliases):
+            if alias and alias not in record['aliases']:record['aliases'].append(alias)
+    for members in PORTFOLIO_HOTELS.values():
+        for label in members:add(label)
+    for label in ANCILLARY_EXTRA_DRIVE_HOTELS:add(label)
+    for key,profile in ANCILLARY_PROPERTY_PROFILES.items():
+        canonical=ANCILLARY_DRIVE_HOTEL_MAP.get(key,profile['display'])
+        add(canonical,[key,profile['display']])
+    for profile,canonical in ANCILLARY_DRIVE_HOTEL_MAP.items():add(canonical,[profile])
+    # These aliases differ from the weekly portfolio labels.
+    for label,aliases in [('Anchor Inn',['Anchor In','Hyannis Anchor In']),('Long Beach',['Allegria','Allegria Hotel']),('Westerly',['Pleasant View Inn']),('Ashworth',['Hampton Beach']),('1620',['Hotel 1620','Plymouth']),('Crowne Pointe',['Crown Pointe'])]:
+        if _reporting_hotel_token(label) in catalog:add(label,aliases)
+    return catalog
+
+
+def _hotel_registry_payload(data):
+    if not isinstance(data,dict) or data.get('version')!=1 or not isinstance(data.get('inactive'),list):raise ValueError('Unsupported reporting hotel settings. Existing settings were retained.')
+    result={'version':1,'inactive':[]};seen=set()
+    for record in data['inactive']:
+        if not isinstance(record,dict) or not isinstance(record.get('label'),str) or not isinstance(record.get('aliases'),list):raise ValueError('Invalid removed-hotel entry.')
+        label=record['label'].strip();aliases=record['aliases']
+        if not _reporting_hotel_token(label) or len(label)>150 or any(not isinstance(a,str) or not _reporting_hotel_token(a) or len(a)>150 for a in aliases):raise ValueError('Invalid hotel name or alias in reporting settings.')
+        key=_reporting_hotel_token(label)
+        if key in seen:raise ValueError('Duplicate removed-hotel entry.')
+        seen.add(key);result['inactive'].append({'label':label,'aliases':list(dict.fromkeys(aliases))})
+    return result
+
+
+def _hotel_registry_read(service):
+    folder=_find_app_data_folder(service)
+    if not folder:return {'folder_id':None,'file_id':None,'sha256':None,'data':json.loads(json.dumps(_HOTEL_REGISTRY_DEFAULT))}
+    files=[f for f in _annual_children(service,folder) if f.get('name')==_HOTEL_REGISTRY_FILE and f.get('mimeType')!='application/vnd.google-apps.folder']
+    if len(files)>1:raise ValueError('Multiple reporting_hotels.json files exist in App Data. No settings were selected or changed.')
+    raw=drive_download(service,files[0]['id']) if files else None
+    data=_hotel_registry_payload(json.loads(raw.decode('utf-8')) if raw is not None else _HOTEL_REGISTRY_DEFAULT)
+    return {'folder_id':folder,'file_id':files[0]['id'] if files else None,'sha256':hashlib.sha256(raw).hexdigest() if raw is not None else None,'data':data}
+
+
+@st.cache_data(ttl=30,show_spinner=False)
+def _hotel_registry_cached():
+    return _hotel_registry_read(get_drive_service())
+
+
+def _hotel_registry_save(service,loaded,inactive):
+    if not st.session_state.get('is_admin'):raise PermissionError('Only an administrator can change reporting hotels.')
+    data=_hotel_registry_payload({'version':1,'inactive':inactive})
+    live=_hotel_registry_read(service)
+    if (live['folder_id'],live['file_id'],live['sha256'])!=(loaded['folder_id'],loaded['file_id'],loaded['sha256']):raise ValueError('Hotel settings changed since loading. Refresh before saving; the other changes were retained.')
+    if not live['folder_id']:raise ValueError('The shared Workbook Updater App Data folder is not visible. Share that existing folder with the app’s service account to save hotel settings.')
+    raw=json.dumps(data,ensure_ascii=False,indent=2).encode('utf-8')
+    if live['file_id']:drive_upload(service,live['file_id'],raw,_HOTEL_REGISTRY_FILE,media_mimetype='application/json')
+    else:
+        media=MediaIoBaseUpload(io.BytesIO(raw),mimetype='application/json',resumable=True)
+        service.files().create(body={'name':_HOTEL_REGISTRY_FILE,'parents':[live['folder_id']]},media_body=media,fields='id',supportsAllDrives=True).execute()
+    _hotel_registry_cached.clear()
+    get_hotels_from_drive.clear()
+
+
+def _initialize_reporting_hotels():
+    global _HOTEL_REPORTING_CATALOG
+    _HOTEL_REPORTING_CATALOG=_reporting_hotel_catalog()
+    try:
+        state=_hotel_registry_cached()
+        prior=st.session_state.get('_hotel_registry_loaded')
+        if prior and prior.get('file_id') and not state.get('folder_id'):raise ValueError('The shared hotel-settings folder is no longer accessible.')
+    except Exception as exc:
+        st.error('Could not load reporting hotel settings: '+str(exc))
+        if st.button('Retry hotel settings',key='retry_hotel_registry'):_hotel_registry_cached.clear();st.rerun()
+        st.stop()
+    st.session_state['_hotel_registry_loaded']=state
+    st.session_state['_hotel_registry_data']=state['data']
+    signature=hashlib.sha256(json.dumps(state['data'],sort_keys=True).encode()).hexdigest()
+    previous=st.session_state.get('_hotel_registry_signature')
+    if previous!=signature:
+        # Invalidate prepared outputs, not uploads or historical workbooks.
+        suffixes=('drive_plans','drive_preview_fingerprint','drive_preview_missing','hil_jobs','hil_preview_fingerprint','hil_problems')
+        selectors={'weekly_snt_hotels','weekly_hil_hotels','annual_2027_selected_folders_v3','annual_audit_hotels','ar_monthly_property','har_property','hotel_registry_remove_choice','hotel_registry_restore_choice'}
+        for key in list(st.session_state):
+            text=str(key)
+            value=st.session_state.get(key)
+            retired_selection=isinstance(value,(list,tuple)) and any(isinstance(item,str) and not _reporting_hotel_active(item) for item in value)
+            if text in selectors or retired_selection or text.endswith(suffixes) or text.startswith('annual_2027_results') or text.startswith('status_property_'):st.session_state.pop(key,None)
+        for key in ('ooo_order','ooo_totals','ooo_adr_lookup','ooo_hotels_seen','ooo_preview_file_ref','ooo_bytes','ooo_file_id','ooo_file_name','ooo_year','ooo_month','ooo_days_included','ooo_skipped','ooo_present_dates'):
+            st.session_state.pop(key,None)
+        st.session_state.pop('weekly_snt_messages',None);st.session_state.pop('weekly_hil_messages',None)
+        st.session_state['_hotel_registry_signature']=signature
+    for members in PORTFOLIO_HOTELS.values():
+        for label in list(members):
+            if not _reporting_hotel_active(label):members.pop(label)
+    for mapping in (KNOWN_MULTI_FOLDER_HOTELS,ANCILLARY_EXTRA_DRIVE_HOTELS):
+        for label in list(mapping):
+            if not _reporting_hotel_active(label):mapping.pop(label)
+    for key,profile in list(ANCILLARY_PROPERTY_PROFILES.items()):
+        if not _reporting_hotel_active(profile['display']):ANCILLARY_PROPERTY_PROFILES.pop(key)
+    for key,label in list(ANCILLARY_DRIVE_HOTEL_MAP.items()):
+        if not _reporting_hotel_active(label):ANCILLARY_DRIVE_HOTEL_MAP.pop(key)
+
+
+def _render_hotel_management():
+    if not st.session_state.get('is_admin'):st.error('Only an administrator can manage reporting hotels.');return
+    st.subheader('Manage hotels')
+    st.caption('Remove sold or inactive hotels from reporting menus. Drive folders, workbooks and historical reports are retained. Changes apply to all app users and can be reversed here.')
+    if st.button('Back to app',key='hotel_registry_back'):st.session_state['view']='main';st.rerun()
+    notice=st.session_state.pop('_hotel_registry_notice',None)
+    if notice:st.success(notice)
+    state=st.session_state['_hotel_registry_loaded']
+    if not state['folder_id']:st.warning('To save changes, the app needs access to its shared Workbook Updater App Data folder. Wolfeboro is already removed by default.')
+    catalog=_HOTEL_REPORTING_CATALOG
+    active={k:r for k,r in catalog.items() if _reporting_hotel_active(r['label'])}
+    if active:
+        selected=st.selectbox('Hotel to remove',sorted(active,key=lambda k:active[k]['label']),format_func=lambda k:active[k]['label'],key='hotel_registry_remove_choice')
+        st.caption('Selected: '+active[selected]['label'])
+        if st.button('Remove from reporting',key='hotel_registry_remove',disabled=not state['folder_id']):
+            try:
+                _hotel_registry_save(get_drive_service(),state,state['data']['inactive']+[active[selected]])
+                st.session_state['_hotel_registry_notice']=active[selected]['label']+' removed from reporting.';st.rerun()
+            except Exception as exc:st.error(str(exc))
+    removed={_reporting_hotel_token(r['label']):r for r in state['data']['inactive']}
+    if removed:
+        st.markdown('**Removed hotels**')
+        selected=st.selectbox('Hotel to restore',list(removed),format_func=lambda k:removed[k]['label'],key='hotel_registry_restore_choice')
+        if st.button('Restore to reporting',key='hotel_registry_restore',disabled=not state['folder_id']):
+            try:
+                _hotel_registry_save(get_drive_service(),state,[r for r in state['data']['inactive'] if _reporting_hotel_token(r['label'])!=selected])
+                st.session_state['_hotel_registry_notice']=removed[selected]['label']+' restored to reporting.';st.rerun()
+            except Exception as exc:st.error(str(exc))
+    if st.button('Refresh hotel settings',key='hotel_registry_refresh'):_hotel_registry_cached.clear();st.rerun()
+
+
 # ── UI ────────────────────────────────────────────────────────────────────────
 
 st.set_page_config(page_title="Linchris Weekly Tools", layout="wide")
@@ -26642,6 +26842,8 @@ if LOGIN_ENABLED and not st.session_state["authenticated"]:
                         st.error(f"Could not submit request: {e}")
 
     st.stop()
+
+_initialize_reporting_hotels()
 
 st.markdown("""
 <style>
@@ -26803,7 +27005,7 @@ with st.container(key="app_header"):
     menu_col, title_col, toggle_col, profile_col = st.columns([1.15, 4.5, 1, 1.25], vertical_alignment="center")
     with menu_col:
         if st.button("← Main menu", key="menu_back", use_container_width=True,
-                     disabled=not st.session_state.get("main_section") and st.session_state.get("view") != "admin_settings"):
+                     disabled=not st.session_state.get("main_section") and st.session_state.get("view") not in ("admin_settings","hotel_settings")):
             st.session_state.pop("main_section", None)
             st.session_state["view"] = "main"
             st.rerun()
@@ -26817,6 +27019,9 @@ with st.container(key="app_header"):
             st.write(f"**{st.session_state.get('username')}**")
             st.caption("Admin" if st.session_state.get("is_admin") else "Editor")
             if st.session_state.get("is_admin"):
+                if st.button("Manage hotels",key="open_hotel_management"):
+                    st.session_state["view"]="hotel_settings"
+                    st.rerun()
                 if st.button("⚙️ Admin Settings", key="open_admin_settings"):
                     st.session_state["view"] = "admin_settings"
                     st.rerun()
@@ -26826,6 +27031,10 @@ with st.container(key="app_header"):
                 st.session_state["username"] = None
                 st.session_state["view"] = "main"
                 st.rerun()
+
+if st.session_state.get('view')=='hotel_settings':
+    _render_hotel_management()
+    st.stop()
 
 if st.session_state.get("view") == "admin_settings" and st.session_state.get("is_admin"):
     _admin_svc = None
@@ -28500,7 +28709,7 @@ def _render_hilton_weekly_property(hotels,shared_srp_file,shared_srp_context=Non
         if manual['permanent_enabled']:required.extend([manual['permanent_rooms'],manual['permanent_revenue']])
         if any(v is None for v in required):needs.append('Daily T−2 totals')
     ready=not needs
-    source_fingerprint=_weekly_upload_fingerprint({'snapshot_policy':'drive_revision_v1','as_of':hilton_as_of,'hotel':selected,'srp':srp_file,'wash':wash_files,'workbooks':wb_sels,'forecast_months':hil_forecast_months_out,'manual':hilton_manual_mtd})
+    source_fingerprint=_weekly_upload_fingerprint({'snapshot_policy':'permanent_hotels_booked_revenue_v3','as_of':hilton_as_of,'hotel':selected,'srp':srp_file,'wash':wash_files,'workbooks':wb_sels,'forecast_months':hil_forecast_months_out,'manual':hilton_manual_mtd})
     if st.session_state.get(ui_key+'hil_preview_fingerprint')!=source_fingerprint:
         for suffix in ('hil_jobs','hil_problems'):st.session_state.pop(ui_key+suffix,None)
 
@@ -28555,7 +28764,7 @@ def _render_hilton_weekly_property(hotels,shared_srp_file,shared_srp_context=Non
                 if wb_type != NEXT_YEAR_ROB_TYPE:
                     actuals = {'rooms': safe_float(manual_mtd.get('total_rooms')) or 0.0, 'revenue': safe_float(manual_mtd.get('total_revenue')) or 0.0, 'sheet': 'Daily manual input', 'through': manual_mtd.get('through') or hilton_as_of - datetime.timedelta(days=2)}
                     current_month_total = hilton_current_month_total(prop['days'], actuals, hilton_as_of)
-                changes, rob_warns = build_hilton_rob_plan(prop['months'], wash['months'], wb[sheet], as_of=hilton_as_of, current_month_total=None if wb_type == NEXT_YEAR_ROB_TYPE else current_month_total, tracked_year=hilton_as_of.year + 1 if wb_type == NEXT_YEAR_ROB_TYPE else hilton_as_of.year, wash_days=wash.get('days'), wk1_ws=wb[ROB_SHEETS[0]] if ROB_SHEETS[0] in wb.sheetnames else None, manual_mtd=None if wb_type == NEXT_YEAR_ROB_TYPE else manual_mtd)
+                changes, rob_warns = build_hilton_rob_plan(prop['months'], wash['months'], wb[sheet], as_of=hilton_as_of, current_month_total=None if wb_type == NEXT_YEAR_ROB_TYPE else current_month_total, tracked_year=hilton_as_of.year + 1 if wb_type == NEXT_YEAR_ROB_TYPE else hilton_as_of.year, wash_days=wash.get('days'), wk1_ws=wb[ROB_SHEETS[0]] if ROB_SHEETS[0] in wb.sheetnames else None, manual_mtd=None if wb_type == NEXT_YEAR_ROB_TYPE else manual_mtd, hotel_name=name, srp_days=prop.get('days'))
                 for w in rob_warns:
                     problems.append(f'{name} — ROB ({file_name}): {w}')
                 writable_changes = [c for c in changes if not c.get('skip_reason')]
@@ -30377,9 +30586,11 @@ def render_best_western_monthly_setup():
         "Monthly ROB and Strategy setup only for Rutland and Springfield. "
         "No weekly report uploads are required for these properties."
     )
+    active_hotels=[name for name in BEST_WESTERN_MONTHLY_HOTELS if _reporting_hotel_active(name)]
+    if not active_hotels:st.info('No active Best Western hotels are configured.');return
     hotel_name = st.selectbox(
         "Best Western hotel",
-        list(BEST_WESTERN_MONTHLY_HOTELS),
+        active_hotels,
         key="bw_monthly_hotel",
     )
     hotel_id = BEST_WESTERN_MONTHLY_HOTELS[hotel_name]
@@ -30763,6 +30974,7 @@ def _render_arev_hilton_tab():
         "into the report but left blank for manual entry in Excel."
     )
 
+    if not PORTFOLIO_HOTELS['Hilton']:st.info('No active Hilton hotels are configured.');return
     har_property = st.selectbox(
         "Hilton Property",
         list(PORTFOLIO_HOTELS["Hilton"].keys()),
@@ -31031,6 +31243,7 @@ def _render_arev_independent_tab():
     ar_properties = [p['display'] for p in ANCILLARY_PROPERTY_PROFILES.values()]
     # Remove duplicate display names while preserving order.
     ar_properties = list(dict.fromkeys(ar_properties))
+    if not ar_properties:st.info('No active independent hotels are configured.');return
     ar_property = st.selectbox("Property", ar_properties, key="ar_monthly_property")
     ar_profile, ar_key = ancillary_profile(ar_property)
 
@@ -32730,6 +32943,7 @@ def _marg_weekly_drive_target(service, report_month):
 
 
 def _render_margaritaville_weekly_tab():
+    if not _reporting_hotel_active('Margaritaville Resort Cape Cod'):st.info('Margaritaville is removed from reporting.');return
     st.markdown('### Margaritaville — Weekly Oaky Reporting')
     st.caption('Current-year upsells combine Oaky with optional commission-form additions. STLY can combine Oaky and Canary upsells. '
                'Each week is a cumulative month-to-date snapshot, as in Hotel 1620’s tracker.')
@@ -32927,6 +33141,8 @@ def _render_arev_status_brand_tab(brand, properties, *, use_oaky=False, use_nor1
         st.markdown("### Margaritaville — Canary + Oaky Multi-Month Builder")
         st.caption("Margaritaville combines grouped Canary and Oaky exports for current year and STLY.")
 
+    properties=[name for name in properties if _reporting_hotel_active(name)]
+    if not properties:st.info('No active hotels are configured for this brand.');return
     status_property = st.selectbox(f"{brand} Property", list(properties), key=f"status_property_{brand}")
 
     status_month_options = _ar_status_month_options(18)
