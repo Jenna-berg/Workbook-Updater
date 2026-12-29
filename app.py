@@ -4410,6 +4410,14 @@ def _strategy_rate_layout(ws,col_map=None,hotel_name=None):
         years=[r for r in (3,4) if re.fullmatch(r'(?:19|20)\d{2}(?:\.0)?',str(_strategy_resolve_header_value(ws,r,c) or '').strip())]
         if years or re.search(r'\b(?:LY|STLY|LAST\s*YEAR|PRIOR\s*YEAR)\b',header,re.I):year_columns.append(c)
     layout['candidates']=candidates
+    brass_key=_strategy_brass_key_rate_panel(ws,col_map,hotel_name)
+    if brass_key:
+        layout.update(brass_key)
+        return layout
+    westerly=_strategy_westerly_rate_panel(ws,col_map,hotel_name)
+    if westerly:
+        layout.update(westerly)
+        return layout
     title=_strategy_norm(_strategy_resolve_header_value(ws,1,1))
     casino=col_map.get('casino_ballroom') and col_map.get('casino_ballroom_ly')
     # Ashworth's revised display contains two year-labelled hotel-rate columns
@@ -27121,12 +27129,205 @@ def _snt_strategy_format_adr_variances(ws):
     return cols
 
 
+def _strategy_brass_key_rate_panel(ws,col_map=None,hotel_name=None):
+    """Recognise only Brass Key's approved eight-room-type legacy panel."""
+    identity=_strategy_norm(hotel_name if hotel_name is not None else _strategy_resolve_header_value(ws,1,1))
+    if 'BRASSKEY' not in identity:return None
+    col_map=col_map or detect_strategy_columns(ws)
+    restriction=_find_restrictions_col(ws);right=col_map.get('trans_rev_ty')
+    if not restriction or not right:return None
+    cols=[c for c in range(restriction+1,right) if _strategy_header_text(ws,c,header_rows=(3,4))]
+    if len(cols)!=9 or cols!=list(range(cols[0],cols[0]+9)):return None
+    labels=[_strategy_norm(_strategy_resolve_header_value(ws,3,c)) for c in cols]
+    legacy=['15K','38K','58K','60K','CLQ','DLK','PSK','SUPK']
+    if labels[-1]!='BRASSKEY':return None
+    if labels[:8]!=legacy and not (labels[0]=='BRASSKEY' and all(label in {legacy[i],'BRASSKEY'} for i,label in enumerate(labels[:8]))):return None
+    return {'own':cols[0],'ly':cols[-1],'restriction':restriction,'brass_key_panel':True,
+            'hidden_room_columns':cols[1:-1],'own_year_row':4,'ly_year_row':4,'year_label_pair':True}
+
+
+def _snt_finish_brass_key(ws,tracked_year):
+    """Approved Brass Key display profile; all positions come from table headers."""
+    layout=_strategy_brass_key_rate_panel(ws)
+    if layout is None:return [],[]
+    from openpyxl.styles import Font,PatternFill,Border,Side
+    from openpyxl.formatting.rule import Rule,CellIsRule
+    from openpyxl.styles.differential import DifferentialStyle
+    first,last,total=_strategy_grid_bounds(ws);own=layout['own'];ly=layout['ly'];restriction=layout['restriction']
+    fill=lambda rgb:PatternFill(patternType='solid',fgColor=rgb,bgColor=rgb)
+    thin=Side(style='thin',color='FF000000')
+    changes=[]
+    for col,year in ((own,tracked_year),(ly,tracked_year-1)):
+        for row,value in ((3,'Brass Key'),(4,year)):
+            if ws.cell(row,col).value!=value:changes.append({'date':None,'row':row,'col':col,'new_value':value,'skip_reason':None,'label':'Brass Key rate heading'})
+    # Retain the hidden room-type inputs and their identities for reference.
+    for col in layout['hidden_room_columns']:
+        dim=ws.column_dimensions[get_column_letter(col)];dim.hidden=True;dim.width=10.13
+    ws.column_dimensions[get_column_letter(ly)].width=10.13
+    for row in range(2,total+1):
+        for col in range(4,ly+1):
+            cell=ws.cell(row,col)
+            if cell.font.name=='Cambria':
+                font=copy(cell.font);font.name='Arial';font.sz=9;cell.font=font
+    # Keep last-year figures; copy only the approved current-rate appearance.
+    for row in range(1,total+1):
+        source=ws.cell(row,own);target=ws.cell(row,ly)
+        for attr in ('font','fill','border','alignment','protection'):setattr(target,attr,copy(getattr(source,attr)))
+        target.number_format=source.number_format
+    for col in (own,ly):
+        cell=ws.cell(4,col);font=copy(cell.font);font.name='Arial';font.sz=9;font.b=True;cell.font=font
+        alignment=copy(cell.alignment);alignment.horizontal='center';cell.alignment=alignment
+    notes=_snt_strategy_notes_column(ws)
+    if notes:
+        ws.column_dimensions[get_column_letter(notes)].width=34.88
+        for row in range(3,total+1):
+            cell=ws.cell(row,notes);cell.fill=fill('FFFF0000')
+            cell.font=Font(name='Arial',sz=9,b=(row in (4,first)),i=(row==first),color='FFFFFFFF')
+            if first<=row<=last:cell.border=Border(right=thin,bottom=thin,top=thin if row==first else Side())
+            elif row==4:
+                border=copy(cell.border);border.top=Side();cell.border=border
+    ws.column_dimensions[get_column_letter(restriction)].width=8.38
+    for row in range(first,last+1):
+        cell=ws.cell(row,restriction);cell.fill=fill('FFCCCCCC')
+        alignment=copy(cell.alignment);alignment.wrapText=True;cell.alignment=alignment
+    weather=None;release=None
+    for col in range(4,restriction):
+        heading=_strategy_norm(_strategy_header_text(ws,col,header_rows=(3,4)))
+        if heading=='WEATHER':weather=col
+        if heading=='RELEASEDATE':release=col
+        if heading=='PULW':ws.cell(4,col).fill=fill('FFE06666');ws.cell(4,col).number_format='mm-dd-yy'
+    if weather:ws.column_dimensions[get_column_letter(weather)].width=19.88
+    # Exact exclusions approved by the user; unrelated Weather rules survive.
+    for cf in list(ws.conditional_formatting):
+        remaining=[]
+        for rule in ws.conditional_formatting[cf]:
+            excluded=False
+            if weather:
+                letter=get_column_letter(weather);region=str(cf.sqref)
+                excluded=(region==f'{letter}{first}:{letter}{last}' and rule.type=='cellIs' and rule.operator=='greaterThan' and rule.formula==['99']) or (region==f'{letter}{first}:{letter}{first+159}' and rule.type=='notContainsBlanks' and rule.formula==[f'LEN(TRIM({letter}{first}))>0'])
+            if not excluded:remaining.append(rule)
+        if remaining:ws.conditional_formatting._cf_rules[cf]=remaining
+        else:ws.conditional_formatting._cf_rules.pop(cf,None)
+    def add_unique(region,rule):
+        for cf in ws.conditional_formatting:
+            if str(cf.sqref)!=region:continue
+            if any(r.type==rule.type and r.operator==rule.operator and r.formula==rule.formula for r in ws.conditional_formatting[cf]):return
+        ws.conditional_formatting.add(region,rule)
+    letter=get_column_letter(restriction)
+    add_unique(f'{letter}{first}:{letter}{last}',CellIsRule(operator='greaterThan',formula=['1'],font=Font(color='FFBDBDBD'),fill=fill('FF9C0006'),border=Border()))
+    if release:
+        letter=get_column_letter(release);formula=[f'LEN(TRIM({letter}1))>0']
+        for cf in list(ws.conditional_formatting):
+            if str(cf.sqref)!=f'{letter}1':continue
+            remaining=[r for r in ws.conditional_formatting[cf] if not (r.type=='notContainsBlanks' and r.formula==formula)]
+            if remaining:ws.conditional_formatting._cf_rules[cf]=remaining
+            else:ws.conditional_formatting._cf_rules.pop(cf,None)
+        add_unique(f'{letter}1:{letter}{last}',Rule(type='notContainsBlanks',formula=formula,dxf=DifferentialStyle(font=Font(b=True,color='FFCCCCCC'),fill=fill('FF9C0006'),border=Border())))
+    # Extend the existing positive-GNPU rule to its TY/LY subheaders without
+    # replacing its other ranges, formula, appearance or priority.
+    fields=detect_strategy_columns(ws);npu=fields.get('grp_npu_ty');npu_ly=fields.get('grp_npu_ly')
+    if npu and npu_ly==npu+1:
+        additions=[]
+        for cf in list(ws.conditional_formatting):
+            for rule in list(ws.conditional_formatting[cf]):
+                if not (rule.type=='cellIs' and rule.operator=='greaterThan' and rule.formula==['0']):continue
+                regions=[];changed=False
+                for region in cf.sqref.ranges:
+                    region=copy(region)
+                    if (region.min_col,region.max_col,region.min_row,region.max_row)==(npu,npu_ly,first,last):region.min_row=4;changed=True
+                    regions.append(str(region))
+                if not changed:continue
+                remaining=[r for r in ws.conditional_formatting[cf] if r is not rule]
+                if remaining:ws.conditional_formatting._cf_rules[cf]=remaining
+                else:ws.conditional_formatting._cf_rules.pop(cf,None)
+                additions.append((' '.join(sorted(regions)),copy(rule)))
+        for region,rule in additions:add_unique(region,rule)
+    return changes,['Brass Key rate/year display and approved formatting reconciled; unused room-type columns hidden; excluded Weather rules omitted.']
+
+
+def _strategy_westerly_rate_panel(ws,col_map=None,hotel_name=None):
+    """Identify Westerly's approved legacy rate display without fixed columns."""
+    identity=_strategy_norm(hotel_name if hotel_name is not None else _strategy_resolve_header_value(ws,1,1))
+    if not any(name in identity for name in ('WESTERLY','PLEASANTVIEW')):return None
+    col_map=col_map or detect_strategy_columns(ws)
+    restriction=_find_restrictions_col(ws);right=col_map.get('trans_rev_ty')
+    if not restriction or not right:return None
+    cols=[c for c in range(restriction+1,right) if _strategy_header_text(ws,c,header_rows=(3,4))]
+    legacy=['ST2DDLE','DOC2DDL','OC1QN','OC1KNG','OC2DDLE','ROC1Q','ROC2D','PL1KS','PL1QN','PL2DDLE','ST1DDLE','ST1KNG','ST1QN','IN2DDLE','ROC1K']
+    if len(cols)!=len(legacy) or cols!=list(range(cols[0],cols[0]+len(legacy))):return None
+    labels=[_strategy_norm(_strategy_resolve_header_value(ws,3,c)) for c in cols]
+    converted=labels[0]==labels[-1]=='WESTERLY' and all(label in {legacy[i],'WESTERLY'} for i,label in enumerate(labels))
+    if labels!=legacy and not converted:return None
+    return {'own':cols[0],'ly':cols[-1],'restriction':restriction,'westerly_panel':True,
+            'hidden_room_columns':cols[1:-1],'own_year_row':4,'ly_year_row':4,'year_label_pair':True}
+
+
+def _snt_finish_westerly(ws,tracked_year):
+    """Approved Westerly layout/formatting; contents, CF and tab colors survive."""
+    layout=_strategy_westerly_rate_panel(ws)
+    if layout is None:return [],[]
+    first,last,total=_strategy_grid_bounds(ws)
+    changes=[]
+    for col,year in ((layout['own'],tracked_year),(layout['ly'],tracked_year-1)):
+        for row,value in ((3,'WESTERLY'),(4,year)):
+            if ws.cell(row,col).value!=value:changes.append({'date':None,'row':row,'col':col,'new_value':value,'skip_reason':None,'label':'Westerly rate heading'})
+        ws.cell(4,col).number_format='General'
+        font=copy(ws.cell(4,col).font);font.b=True;ws.cell(4,col).font=font
+    for col in layout['hidden_room_columns']:ws.column_dimensions[get_column_letter(col)].hidden=True
+    # Work only in the actual report, excluding stale styled rows below totals.
+    for row in range(1,total+1):
+        for col in range(1,ws.max_column+1):
+            cell=ws.cell(row,col)
+            if isinstance(cell,openpyxl.cell.cell.MergedCell):continue
+            font=copy(cell.font);font.sz=9
+            if font.name is None:font.name='Arial'
+            cell.font=font
+            alignment=copy(cell.alignment);alignment.horizontal='center';cell.alignment=alignment
+    # Money fields are recognised by their own headers, rather than applying
+    # currency to whole sheet columns (which would also change date/room cells).
+    money=set();right=detect_strategy_columns(ws).get('trans_rev_ty')
+    if right:
+        for col in range(right,ws.max_column+1):
+            header=_strategy_header_text(ws,col,header_rows=(3,4))
+            if '%' not in header and re.search(r'\b(?:REV(?:ENUE)?|ADR)\b',header,re.I):money.add(col)
+        for col in sorted(money):
+            if col+1 not in money or col+2 in money or col+2>ws.max_column:continue
+            ty=_strategy_norm(_strategy_header_text(ws,col,header_rows=(3,4)))
+            ly=_strategy_norm(_strategy_header_text(ws,col+1,header_rows=(3,4)))
+            if not ('TY' in ty and 'LY' in ly and ty.replace('TY','',1)==ly.replace('LY','',1)):continue
+            header=_strategy_header_text(ws,col+2,header_rows=(3,4))
+            norm=_strategy_norm(header)
+            if '%' in header:continue
+            if norm in ('VAR','VARIANCE'):money.add(col+2)
+            elif not norm:
+                # Some NPU variance columns have no heading; require a real
+                # same-row TY-minus-LY formula before treating them as money.
+                left=get_column_letter(col);right_letter=get_column_letter(col+1)
+                if any(re.fullmatch(rf'=\s*\$?{left}\$?{row}\s*-\s*\$?{right_letter}\$?{row}',str(ws.cell(row,col+2).value or ''),re.I) for row in range(first,min(last,first+4)+1)):money.add(col+2)
+        for col in money:
+            for row in range(first,total+1):
+                if not isinstance(ws.cell(row,col),openpyxl.cell.cell.MergedCell):ws.cell(row,col).number_format='"$"#,##0.00'
+    return changes,['Westerly seasonal rate/year display, hidden room-type columns and approved text/money formatting reconciled.']
+
+
 def _snt_finish_strategy_report(wb,sheet_name,previous_month=None):
     changes,matched=_snt_strategy_carry_notes(wb,sheet_name,previous_month)
     cols=_snt_strategy_format_adr_variances(wb[sheet_name])
     details=[]
     if changes:details.append(f'{len(changes)} existing event notes carried forward by stay date with their formatting.')
     if cols:details.append('ADR variances formatted as dollars with two decimals, including totals.')
+    if _strategy_brass_key_rate_panel(wb[sheet_name]):
+        dates=build_date_row_map(wb,sheet_name,fallback_to_wkone=False)
+        year=min(dates).year if dates else datetime.date.today().year
+        brass_changes,brass_details=_snt_finish_brass_key(wb[sheet_name],year)
+        return changes+brass_changes,details+brass_details
+    if _strategy_westerly_rate_panel(wb[sheet_name]):
+        context=getattr(wb,'_strategy_calendar_context',{}).get(sheet_name,{})
+        first_date,_=_strategy_first_date(wb,wb[sheet_name],_strategy_ty_date_column(wb[sheet_name],wb))
+        start=context.get('start') or first_date
+        year=start.year if start else datetime.date.today().year
+        westerly_changes,westerly_details=_snt_finish_westerly(wb[sheet_name],year)
+        return changes+westerly_changes,details+westerly_details
     return changes,details
 
 
@@ -27894,7 +28095,8 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
             original_strategy_bytes=None;finishing_details=[]
             if wb_type=='Strategy Report':
                 note_changes,finishing_details=_snt_finish_strategy_report(wb,sheet,prev_month_sr_wb)
-                changes+=note_changes
+                existing={(c['row'],c['col'],repr(c['new_value'])) for c in changes if not c.get('skip_reason')}
+                changes+=[c for c in note_changes if (c['row'],c['col'],repr(c['new_value'])) not in existing]
             elif wb_type in ('ROB',NEXT_YEAR_ROB_TYPE):
                 if _snt_rob_reference_formatting(wb):finishing_details.append('Budget/reference display formatting reconciled across weeks; existing figures and formulas retained.')
             if wb_type in ('Strategy Report','ROB',NEXT_YEAR_ROB_TYPE):
@@ -27995,7 +28197,7 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
             del st.session_state[ui_key + 'undo_snapshot']
         return (saved, errors)
     ready=bool(drive_csv and wb_sels and hotel_id)
-    source_fingerprint=_weekly_upload_fingerprint({'snapshot_policy':'snt_approved_finishing_v8','strategy_calendar':strategy_calendar_mode,'strategy_closed':strategy_closed,'strategy_week':strategy_week,'as_of':datetime.date.today(),'hotel':hotel_name,'folder':hotel_id,'workbooks':wb_sels,'bob':drive_csv,'rates':drive_rate_csv,'lighthouse':drive_lighthouse_xlsx,'npu':drive_npu_compare_csv,'forecast_months':forecast_months_out})
+    source_fingerprint=_weekly_upload_fingerprint({'snapshot_policy':'snt_westerly_finishing_v10','strategy_calendar':strategy_calendar_mode,'strategy_closed':strategy_closed,'strategy_week':strategy_week,'as_of':datetime.date.today(),'hotel':hotel_name,'folder':hotel_id,'workbooks':wb_sels,'bob':drive_csv,'rates':drive_rate_csv,'lighthouse':drive_lighthouse_xlsx,'npu':drive_npu_compare_csv,'forecast_months':forecast_months_out})
     if st.session_state.get(ui_key+'drive_preview_fingerprint')!=source_fingerprint:
         for suffix in ('drive_plans','drive_preview_missing','drive_preparation_notices'):st.session_state.pop(ui_key+suffix,None)
     plans=st.session_state.get(ui_key+'drive_plans',{})
