@@ -4280,6 +4280,8 @@ def _strategy_rate_name(value):
     text=unicodedata.normalize('NFKD',str(value or '')).encode('ascii','ignore').decode().upper()
     for pattern,replacement in ((r'\bHTL\b','HOTEL'),(r'\bHGI\b','HILTON GARDEN INN'),(r'\bHIEXP\b','HOLIDAY INN EXPRESS'),(r'\bBW\b','BEST WESTERN'),(r'\bPTOWN\b','PROVINCETOWN'),(r'\bHARBOUR\b','HARBOR')):
         text=re.sub(pattern,replacement,text)
+    # Marketing qualifiers must not obscure a property's distinctive brand.
+    text=re.sub(r'\bBY\s+(?:MARRIOTT|HILTON|IHG|WYNDHAM|CHOICE)\b',' ',text)
     text=re.sub(r'\b(?:19|20)\d{2}(?:\.0)?\b',' ',text)
     text=re.sub(r'\b(?:RATE|RATES|CURRENT|TY|AND|ON|AT|THE)\b',' ',text)
     return text
@@ -26450,12 +26452,23 @@ if LOGIN_ENABLED and not st.session_state["authenticated"]:
 
 st.markdown("""
 <style>
-  .block-container { max-width: 100% !important; padding-left: 2rem !important; padding-right: 2rem !important; }
+  .block-container {
+    max-width: 100% !important;
+    padding: 4rem 1.5rem 1.5rem !important;
+  }
+  [data-testid="stVerticalBlock"] { gap: 0.75rem; }
+  .st-key-app_header h3 { margin: 0; padding: 0; font-size: 1.2rem; }
+  .stTabs [data-baseweb="tab-panel"] { padding-top: 0.6rem; }
+  [data-testid="stFileUploaderDropzone"] { padding: 0.75rem 1rem; }
+  @media (max-width: 768px) {
+    .block-container { padding-left: 0.75rem !important; padding-right: 0.75rem !important; }
+    .stTabs [data-baseweb="tab"] { padding: 6px 12px !important; }
+  }
 
   .stTabs [data-baseweb="tab-list"] { gap: 8px; border-bottom: 1px solid #E5E7EB; }
   .stTabs [data-baseweb="tab"] {
     background: #F1F3F5; color: #1E293B;
-    border-radius: 6px 6px 0 0; padding: 8px 20px; font-weight: 600;
+    border-radius: 6px 6px 0 0; padding: 6px 16px; font-weight: 600;
   }
   .stTabs [aria-selected="true"] {
     background: #2563EB !important; color: #FFFFFF !important;
@@ -26469,8 +26482,8 @@ st.markdown("""
   button[data-testid="stBaseButton-pillsActive"] {
     border-radius: 8px !important;
     border: 1.5px solid #94A3B8 !important;
-    font-size: 1.5rem !important;
-    padding: 1rem 1.8rem !important;
+    font-size: 1rem !important;
+    padding: 0.45rem 0.85rem !important;
   }
   button[data-testid="stBaseButton-pillsActive"] {
     background-color: #2563EB !important;
@@ -26478,13 +26491,13 @@ st.markdown("""
     color: #FFFFFF !important;
   }
 
-  /* Larger, consistent widget labels + selectbox text app-wide */
-  label[data-testid="stWidgetLabel"] p { font-size: 1.2rem !important; }
-  div[data-testid="stSelectbox"] div[data-baseweb="select"] div { font-size: 1.25rem !important; }
-  [data-testid="stFileUploaderDropzone"] { font-size: 1.15rem !important; }
-  [data-testid="stFileUploaderDropzoneInstructions"] span { font-size: 1.15rem !important; }
+  /* Consistent readable controls without oversized labels or upload areas. */
+  label[data-testid="stWidgetLabel"] p { font-size: 1rem !important; }
+  div[data-testid="stSelectbox"] div[data-baseweb="select"] div { font-size: 1rem !important; }
+  [data-testid="stFileUploaderDropzone"] { font-size: 1rem !important; }
+  [data-testid="stFileUploaderDropzoneInstructions"] span { font-size: 1rem !important; }
   ul[data-testid="stSelectboxVirtualDropdown"] li {
-    font-size: 1.25rem !important;
+    font-size: 1rem !important;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
   }
@@ -26593,27 +26606,33 @@ def render_admin_settings(svc, users_file_id, users_err):
                 st.rerun()
 
 
-title_col, toggle_col, profile_col = st.columns([5, 1, 1])
-with title_col:
-    st.title("Linchris Hotel Corporation — Weekly Update Tools")
-with toggle_col:
-    st.write("")
-    test_mode = st.toggle("Test Mode", value=False, key="test_mode")
-with profile_col:
-    st.write("")
-    with st.popover(f"👤 {st.session_state.get('username') or 'Account'}"):
-        st.write(f"**{st.session_state.get('username')}**")
-        st.caption("Admin" if st.session_state.get("is_admin") else "Editor")
-        if st.session_state.get("is_admin"):
-            if st.button("⚙️ Admin Settings", key="open_admin_settings"):
-                st.session_state["view"] = "admin_settings"
-                st.rerun()
-        if st.button("Log Out", key="logout_btn"):
-            st.session_state["authenticated"] = False
-            st.session_state["is_admin"] = False
-            st.session_state["username"] = None
+with st.container(key="app_header"):
+    menu_col, title_col, toggle_col, profile_col = st.columns([1.15, 4.5, 1, 1.25], vertical_alignment="center")
+    with menu_col:
+        if st.button("← Main menu", key="menu_back", use_container_width=True,
+                     disabled=not st.session_state.get("main_section") and st.session_state.get("view") != "admin_settings"):
+            st.session_state.pop("main_section", None)
             st.session_state["view"] = "main"
             st.rerun()
+    with title_col:
+        section_title=st.session_state.get("main_section") or "Reporting Tools"
+        st.markdown(f"### Linchris · {section_title}")
+    with toggle_col:
+        test_mode = st.toggle("Test Mode", value=False, key="test_mode")
+    with profile_col:
+        with st.popover(f"👤 {st.session_state.get('username') or 'Account'}"):
+            st.write(f"**{st.session_state.get('username')}**")
+            st.caption("Admin" if st.session_state.get("is_admin") else "Editor")
+            if st.session_state.get("is_admin"):
+                if st.button("⚙️ Admin Settings", key="open_admin_settings"):
+                    st.session_state["view"] = "admin_settings"
+                    st.rerun()
+            if st.button("Log Out", key="logout_btn"):
+                st.session_state["authenticated"] = False
+                st.session_state["is_admin"] = False
+                st.session_state["username"] = None
+                st.session_state["view"] = "main"
+                st.rerun()
 
 if st.session_state.get("view") == "admin_settings" and st.session_state.get("is_admin"):
     _admin_svc = None
@@ -27033,6 +27052,136 @@ def render_strategy_seasonal_cleanup(hotels):
         if plan.get('backup_id'):st.markdown(f"[{plan['hotel']} — original workbook backup](https://drive.google.com/file/d/{plan['backup_id']}/view)")
 
 
+def _snt_strategy_notes_column(ws):
+    named=[]
+    for col in range(4,min(ws.max_column,80)+1):
+        labels=[_strategy_resolve_header_value(ws,row,col) for row in (3,4)]
+        if any(_strategy_norm(v) in {'NOTES','NOTE','EVENTNOTES','EVENTSNOTES'} for v in labels+[' '.join(str(v or '') for v in labels)]):named.append(col)
+    if len(named)==1:return named[0]
+    if named:return None
+    # Older SNT weeks leave Notes unlabelled between Available Rooms and
+    # Restrictions. Require that exact one-column gap and an empty heading.
+    restriction=_find_restrictions_col(ws)
+    if not restriction or restriction<6:return None
+    candidate=restriction-1
+    if _strategy_header_text(ws,candidate,header_rows=(2,3,4)):return None
+    left=_strategy_norm(_strategy_header_text(ws,candidate-1,header_rows=(2,3,4)))
+    return candidate if 'AVAIL' in left and ('ROOM' in left or 'RMS' in left) else None
+
+
+def _snt_strategy_carry_notes(wb,sheet_name,previous_month=None):
+    ws=wb[sheet_name];destination_col=_snt_strategy_notes_column(ws)
+    if destination_col is None:return [],0
+    destinations=build_date_row_map(wb,sheet_name,fallback_to_wkone=False)
+    index=STRATEGY_SHEETS.index(sheet_name)
+    candidates=[(wb,sn) for sn in reversed(STRATEGY_SHEETS[:index]) if sn in wb.sheetnames]
+    if previous_month is not None:
+        previous_sheet=_strategy_last_completed_snapshot(previous_month)
+        if previous_sheet:candidates.append((previous_month,previous_sheet))
+    changes=[];handled=set()
+    for source_book,source_name in candidates:
+        if len(handled)==len(destinations):break
+        source=source_book[source_name];source_col=_snt_strategy_notes_column(source)
+        if source_col is None:continue
+        dates=build_date_row_map(source_book,source_name,fallback_to_wkone=False)
+        for date in set(destinations)&set(dates):
+            if date in handled:continue
+            handled.add(date)
+            target=ws.cell(destinations[date],destination_col)
+            # A note already entered on the destination always takes priority.
+            if target.value not in (None,''):continue
+            cell=source.cell(dates[date],source_col)
+            if is_formula(cell.value):continue
+            for attr in ('font','fill','border','alignment','protection'):
+                setattr(target,attr,copy(getattr(cell,attr)))
+            target.number_format=cell.number_format
+            if cell.value not in (None,''):
+                changes.append({'date':date,'row':target.row,'col':target.column,
+                    'label':'Event note carried from previous week','new_value':cell.value,'skip_reason':None})
+    return changes,len(handled)
+
+
+def _snt_strategy_format_adr_variances(ws):
+    """Recognise adjacent TY ADR / LY ADR / variance groups by their labels."""
+    cols=[]
+    for col in range(4,ws.max_column-1):
+        ty=_strategy_norm(_strategy_header_text(ws,col,header_rows=(3,4)))
+        ly=_strategy_norm(_strategy_header_text(ws,col+1,header_rows=(3,4)))
+        variance_header=_strategy_header_text(ws,col+2,header_rows=(3,4))
+        variance=_strategy_norm(variance_header)
+        if '%' in variance_header:continue
+        if not ('ADR' in ty and 'TY' in ty and 'LY' not in ty and 'ADR' in ly and 'LY' in ly and 'TY' not in ly):continue
+        if ty.replace('TY','',1)!=ly.replace('LY','',1):continue
+        if variance not in ('VAR','VARIANCE'):continue
+        cols.append(col+2)
+    first,last,total=_strategy_grid_bounds(ws)
+    for col in cols:
+        for row in range(first,total+1):
+            if not isinstance(ws.cell(row,col),openpyxl.cell.cell.MergedCell):ws.cell(row,col).number_format='"$"#,##0.00'
+    return cols
+
+
+def _snt_finish_strategy_report(wb,sheet_name,previous_month=None):
+    changes,matched=_snt_strategy_carry_notes(wb,sheet_name,previous_month)
+    cols=_snt_strategy_format_adr_variances(wb[sheet_name])
+    details=[]
+    if changes:details.append(f'{len(changes)} existing event notes carried forward by stay date with their formatting.')
+    if cols:details.append('ADR variances formatted as dollars with two decimals, including totals.')
+    return changes,details
+
+
+def _snt_rob_reference_columns(ws):
+    budget=[];last_year=[]
+    for col in range(2,min(ws.max_column,20)+1):
+        header=_strategy_norm(_strategy_header_text(ws,col,header_rows=(2,3,4)))
+        if 'BUDGET' in header and 'VS' not in header and 'VARIANCE' not in header:budget.append(col)
+        if ('MONTHEND' in header or 'LASTYEAR' in header or 'STLY' in header) and 'VS' not in header:last_year.append(col)
+    pairs=[(a,b) for a in budget for b in last_year if b==a+1]
+    return pairs[0] if len(pairs)==1 else None
+
+
+def _snt_rob_reference_formatting(wb):
+    """Style only the recognised budget/reference block, never its contents."""
+    sheets=[wb[sn] for sn in ROB_SHEETS if sn in wb.sheetnames]
+    reference=next((ws for ws in sheets if _snt_rob_reference_columns(ws)),None)
+    if reference is None:return 0
+    reference_cols=_snt_rob_reference_columns(reference)
+    blocks=rob_month_blocks(reference);headers=_rob_month_header_rows(reference)
+    currency='_("$"* #,##0_);_("$"* \\(#,##0\\);_("$"* "-"??_);_(@_)'
+    rate='_("$"* #,##0.00_);_("$"* \\(#,##0.00\\);_("$"* "-"??_);_(@_)'
+    for labels in blocks.values():
+        base_adr=next((row for label,row in labels.items() if label=='adr'),None)
+        for label,row in labels.items():
+            for col in reference_cols:
+                cell=reference.cell(row,col)
+                if isinstance(cell,openpyxl.cell.cell.MergedCell):continue
+                norm=_strategy_norm(label)
+                if 'ADR' in norm:
+                    cell.number_format=rate
+                    if base_adr and 'GROUP' in norm:
+                        border=copy(cell.border);border.top=copy(reference.cell(base_adr,col).border.top);cell.border=border
+                elif 'REVENUE' in norm or norm.endswith('REV'):cell.number_format=currency
+                elif norm in {'ROOMNIGHTS','RMSSOLD','ROOMSSOLD','GROUPRMSSOLD','GROUPROOMSSOLD','PERMRMSSOLD','PERMROOMSSOLD'}:
+                    if '$' in cell.number_format or re.search(r'0\.0',cell.number_format):cell.number_format='#,##0'
+    matched=0
+    for ws in sheets:
+        cols=_snt_rob_reference_columns(ws)
+        if cols is None:continue
+        target_blocks=rob_month_blocks(ws);target_headers=_rob_month_header_rows(ws)
+        for month,labels in target_blocks.items():
+            rows=[(row,blocks.get(month,{}).get(label)) for label,row in labels.items()]
+            if month in headers and month in target_headers:rows.append((target_headers[month],headers[month]))
+            for row,source_row in rows:
+                if source_row is None:continue
+                for col,source_col in zip(cols,reference_cols):
+                    target=ws.cell(row,col);source=reference.cell(source_row,source_col)
+                    if isinstance(target,openpyxl.cell.cell.MergedCell):continue
+                    for attr in ('font','fill','border','alignment','protection'):setattr(target,attr,copy(getattr(source,attr)))
+                    target.number_format=source.number_format
+                    matched+=1
+    return matched
+
+
 def _snt_weekly_preview_rows(jobs):
     rows=[]
     for job in jobs:
@@ -27368,7 +27517,8 @@ def _hilton_save_weekly_jobs(service,cards):
         for card in cards:
             for job in card['jobs']:_weekly_assert_unchanged(service,job)
     except Exception as exc:
-        for card in cards:st.session_state.pop(card['ui_key']+'hil_jobs',None)
+        for card in cards:
+            for suffix in ('hil_jobs','hil_preview_fingerprint','hil_problems'):st.session_state.pop(card['ui_key']+suffix,None)
         return [('error','No files were saved. Rebuild the preview: '+str(exc))]
     messages=[]
     for card in cards:
@@ -27377,7 +27527,8 @@ def _hilton_save_weekly_jobs(service,cards):
             messages.extend(('success','Saved '+str(name)) for name in saved)
             messages.extend(('error',card['hotel']+': '+str(error)) for error in errors)
         except Exception as exc:messages.append(('error',card['hotel']+': '+str(exc)))
-        finally:st.session_state.pop(card['ui_key']+'hil_jobs',None)
+        finally:
+            for suffix in ('hil_jobs','hil_preview_fingerprint','hil_problems'):st.session_state.pop(card['ui_key']+suffix,None)
     return messages
 
 
@@ -27740,13 +27891,18 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
                 if not operational:
                     _snt_build_notice('warning',f'Forecast ({current_month:%b %Y}): no daily rooms, ADR, or revenue values matched the destination dates. The workbook was not queued, so an as-of-date-only update cannot be saved.')
                     continue
-            original_strategy_bytes=None
+            original_strategy_bytes=None;finishing_details=[]
             if wb_type=='Strategy Report':
+                note_changes,finishing_details=_snt_finish_strategy_report(wb,sheet,prev_month_sr_wb)
+                changes+=note_changes
+            elif wb_type in ('ROB',NEXT_YEAR_ROB_TYPE):
+                if _snt_rob_reference_formatting(wb):finishing_details.append('Budget/reference display formatting reconciled across weeks; existing figures and formulas retained.')
+            if wb_type in ('Strategy Report','ROB',NEXT_YEAR_ROB_TYPE):
                 original_strategy_bytes=wb_bytes;prepared=io.BytesIO();wb.save(prepared);wb_bytes=prepared.getvalue()
             all_plans[wb_type] = {'file_id': file_id, 'file_name': file_name, 'wb_bytes': wb_bytes, 'source_revision': source_revision, 'sheet': sheet, 'changes': changes, 'warnings': warnings}
             if original_strategy_bytes is not None:
                 all_plans[wb_type]['original_wb_bytes']=original_strategy_bytes
-                all_plans[wb_type]['diagnostics']=list(strategy_diagnostics)
+                all_plans[wb_type]['diagnostics']=(list(strategy_diagnostics) if wb_type=='Strategy Report' else [])+finishing_details
         if 'Forecast' in wb_sels and int(forecast_months_out or 0) > 0:
             base_month = datetime.date.today().replace(day=1)
             for offset in range(1, int(forecast_months_out or 0) + 1):
@@ -27839,7 +27995,7 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
             del st.session_state[ui_key + 'undo_snapshot']
         return (saved, errors)
     ready=bool(drive_csv and wb_sels and hotel_id)
-    source_fingerprint=_weekly_upload_fingerprint({'snapshot_policy':'snt_rate_validation_v7','strategy_calendar':strategy_calendar_mode,'strategy_closed':strategy_closed,'strategy_week':strategy_week,'as_of':datetime.date.today(),'hotel':hotel_name,'folder':hotel_id,'workbooks':wb_sels,'bob':drive_csv,'rates':drive_rate_csv,'lighthouse':drive_lighthouse_xlsx,'npu':drive_npu_compare_csv,'forecast_months':forecast_months_out})
+    source_fingerprint=_weekly_upload_fingerprint({'snapshot_policy':'snt_approved_finishing_v8','strategy_calendar':strategy_calendar_mode,'strategy_closed':strategy_closed,'strategy_week':strategy_week,'as_of':datetime.date.today(),'hotel':hotel_name,'folder':hotel_id,'workbooks':wb_sels,'bob':drive_csv,'rates':drive_rate_csv,'lighthouse':drive_lighthouse_xlsx,'npu':drive_npu_compare_csv,'forecast_months':forecast_months_out})
     if st.session_state.get(ui_key+'drive_preview_fingerprint')!=source_fingerprint:
         for suffix in ('drive_plans','drive_preview_missing','drive_preparation_notices'):st.session_state.pop(ui_key+suffix,None)
     plans=st.session_state.get(ui_key+'drive_plans',{})
@@ -28029,7 +28185,9 @@ def _render_hilton_weekly_property(hotels,shared_srp_file,shared_srp_context=Non
 
     jobs=st.session_state.get(ui_key+'hil_jobs') or []
     problems=st.session_state.get(ui_key+'hil_problems') or []
-    attempted=st.session_state.get(ui_key+'hil_preview_fingerprint')==source_fingerprint
+    # A matching fingerprint alone can survive a save; only an existing
+    # preview record represents an attempted build that can be incomplete.
+    attempted=(ui_key+'hil_jobs' in st.session_state and st.session_state.get(ui_key+'hil_preview_fingerprint')==source_fingerprint)
     labels=[job['key'].split(' — ',1)[-1] for job in jobs]
     expected=[f'Forecast ({hilton_as_of:%b %Y})' if label=='Forecast' else label for label in wb_sels]
     if 'Forecast' in wb_sels:expected.extend(f'Forecast ({_month_offset(hilton_as_of,offset):%b %Y})' for offset in range(1,int(hil_forecast_months_out or 0)+1))
@@ -29651,7 +29809,7 @@ if _section not in (SECTION_REVENUE, SECTION_FINANCIAL):
     st.markdown(
         """
         <style>
-          div[data-testid="stButton"] > button {
+          .st-key-main_menu_cards div[data-testid="stButton"] > button {
               height: 200px;
               border: 2px solid #d6dce4;
               border-radius: 14px;
@@ -29662,33 +29820,33 @@ if _section not in (SECTION_REVENUE, SECTION_FINANCIAL):
           }
           /* Streamlit renders each blank-line-separated part of the label as
              its own <p>, so the icon, title and subtitle can be sized apart. */
-          div[data-testid="stButton"] > button p {
+          .st-key-main_menu_cards div[data-testid="stButton"] > button p {
               color: #1F3864;
               margin: 0;
           }
-          div[data-testid="stButton"] > button p:nth-of-type(1) {
+          .st-key-main_menu_cards div[data-testid="stButton"] > button p:nth-of-type(1) {
               font-size: 2.6rem;
               line-height: 1.5;
           }
-          div[data-testid="stButton"] > button p:nth-of-type(2) {
+          .st-key-main_menu_cards div[data-testid="stButton"] > button p:nth-of-type(2) {
               font-size: 1.3rem;
               font-weight: 700;
               line-height: 1.9;
           }
-          div[data-testid="stButton"] > button p:nth-of-type(3) {
+          .st-key-main_menu_cards div[data-testid="stButton"] > button p:nth-of-type(3) {
               font-size: .82rem;
               font-weight: 400;
               color: #5a6b8c;
               line-height: 1.6;
           }
-          div[data-testid="stButton"] > button:hover {
+          .st-key-main_menu_cards div[data-testid="stButton"] > button:hover {
               border-color: #1F3864;
               background: #f4f7fd;
               transform: translateY(-3px);
               box-shadow: 0 8px 22px rgba(31,56,100,.18);
               color: #1F3864;
           }
-          div[data-testid="stButton"] > button:focus:not(:active) {
+          .st-key-main_menu_cards div[data-testid="stButton"] > button:focus:not(:active) {
               border-color: #1F3864;
               color: #1F3864;
           }
@@ -29696,31 +29854,23 @@ if _section not in (SECTION_REVENUE, SECTION_FINANCIAL):
         """,
         unsafe_allow_html=True,
     )
-    st.write("")
-    _pad_l, _card_l, _card_r, _pad_r = st.columns([1, 3, 3, 1])
-    with _card_l:
-        if st.button(
-            "📈\n\nRevenue Management\n\nWeekly Update · Ancillary · OOO",
-            key="menu_revenue", use_container_width=True,
-        ):
-            st.session_state["main_section"] = SECTION_REVENUE
-            st.rerun()
-    with _card_r:
-        if st.button(
-            "💵\n\nFinancial Tools\n\nP&L · 1-Year Projection",
-            key="menu_financial", use_container_width=True,
-        ):
-            st.session_state["main_section"] = SECTION_FINANCIAL
-            st.rerun()
+    with st.container(key="main_menu_cards"):
+        _pad_l, _card_l, _card_r, _pad_r = st.columns([1, 3, 3, 1])
+        with _card_l:
+            if st.button(
+                "📈\n\nRevenue Management\n\nWeekly Update · Ancillary · OOO",
+                key="menu_revenue", use_container_width=True,
+            ):
+                st.session_state["main_section"] = SECTION_REVENUE
+                st.rerun()
+        with _card_r:
+            if st.button(
+                "💵\n\nFinancial Tools\n\nP&L · 1-Year Projection",
+                key="menu_financial", use_container_width=True,
+            ):
+                st.session_state["main_section"] = SECTION_FINANCIAL
+                st.rerun()
     st.stop()
-
-_back, _title = st.columns([1, 6])
-with _back:
-    if st.button("← Main menu", key="menu_back"):
-        st.session_state.pop("main_section", None)
-        st.rerun()
-with _title:
-    st.markdown(f"#### {_section}")
 
 BEST_WESTERN_MONTHLY_HOTELS = {
     "RUTLAND": "1jdD4DP01HPHAPO0jsZv-5IptyDSqgv6E",
@@ -30155,15 +30305,11 @@ if _section == SECTION_REVENUE:
 
 if _section == SECTION_REVENUE:
     with tab_weekly:
-        st.divider()
-        # ── Google Drive Update ───────────────────────────────────────────────────────
-        col_title, col_month = st.columns([5, 2])
+        col_title, col_month = st.columns([4, 2], vertical_alignment="center")
         with col_title:
-            st.header("Weekly Workbook Update")
+            st.subheader("Weekly Workbook Update")
         with col_month:
-            st.write("")
-            st.write("")
-            st.caption(f"📅 Current month: **{datetime.date.today().strftime('%B %Y')}**")
+            st.caption(f"Reporting month: **{datetime.date.today().strftime('%B %Y')}**")
 
         all_discovered = get_hotels_from_drive()
 
