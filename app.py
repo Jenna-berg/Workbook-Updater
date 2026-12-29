@@ -2401,9 +2401,9 @@ def detect_strategy_columns(ws):
     max_col = ws.max_column
     headers = {}
     for c in range(1, max_col + 1):
-        r2_val = str(ws.cell(2, c).value or "").strip()
-        r3_val = str(ws.cell(3, c).value or "").strip()
-        r4_val = str(ws.cell(4, c).value or "").strip()
+        r2_val = str(_strategy_resolve_header_value(ws, 2, c) or "").strip()
+        r3_val = str(_strategy_resolve_header_value(ws, 3, c) or "").strip()
+        r4_val = str(_strategy_resolve_header_value(ws, 4, c) or "").strip()
 
         logical = " ".join(
             part for part in (r2_val, r3_val, r4_val)
@@ -4075,7 +4075,7 @@ def parse_rate_csv(file_bytes: bytes) -> pd.DataFrame:
                     "doubleoccupancyrate", "single", "singlerate", "singleoccupancy", "singleoccupancyrate", "1guest", "1guestrate", "rate", "roomrate",
                     "bar", "barrate", "baserate", "sellrate",
                     "2guests", "2guestrate",
-                    "mlos", "minlos", "minstay", "minimumstay",
+                    "mlos", "minlos", "minimumlos", "minstay", "minimumstay",
                     "minlengthofstay", "minimumlengthofstay",
                 }
                 or ("double" in v and ("rate" in v or "occupancy" in v))
@@ -4194,26 +4194,10 @@ def find_header_col(ws, keyword, header_rows=(2, 3, 4)):
     return min(matches) if matches else None
 
 
-def find_restrictions_col(ws, upto_col=None):
-    """Find the 'Restrictions' header column, scanning rows 3-4.
-    The header can be split across those two rows AND hyphenated for
-    word-wrap (e.g. 'Restric'+'tions', or 'Restri-'+'ctions' — confirmed on
-    a real hotel's sheet, ALLEGRIA/'Long Beach'). Stripping spaces and
-    hyphens before matching handles both forms; a plain substring search on
-    the raw concatenation misses the hyphenated one and returns nothing.
+def find_restrictions_col(ws,upto_col=None):
+    columns=_strategy_restriction_columns(ws,upto_col)
+    return columns[0] if len(columns)==1 else None
 
-    Also confirmed a master template with the header simply misspelled —
-    'Restictions' (missing the second 'r') on Hampton/Ashworth By The Sea, in
-    a single cell, no split at all. Rather than chase every possible typo,
-    match on 'REST' + 'TION' both present, which covers correct spelling,
-    the hyphenated/split form, and this typo alike.
-    """
-    upto_col = upto_col or ws.max_column
-    for c in range(1, upto_col + 1):
-        combined_hdr = (str(ws.cell(3, c).value or "") + str(ws.cell(4, c).value or "")).upper().replace(" ", "").replace("-", "")
-        if "REST" in combined_hdr and "TION" in combined_hdr:
-            return c
-    return None
 
 
 def _strategy_norm(v):
@@ -4306,6 +4290,8 @@ def _strategy_rate_name_score(source,header):
     a=_strategy_rate_name(source);b=_strategy_rate_name(header);na=_strategy_norm(a);nb=_strategy_norm(b)
     if not na or not nb:return 0
     if na==nb:return 100
+    # Hotel 1620 is a numeric property name, not a year or a room count.
+    if ((na=='1620' and re.search(r'\b1620\b',b)) or (nb=='1620' and re.search(r'\b1620\b',a))):return 95
     if min(len(na),len(nb))>=5 and (na in nb or nb in na):return 90
     ta=_strategy_name_tokens(a);tb=_strategy_name_tokens(b);shared=ta&tb
     if shared and (ta<=tb or tb<=ta):
@@ -4344,6 +4330,66 @@ def _strategy_unique_rate_match(ws,names):
     return ranked[0][1],ranked[0][2],'matched hotel header'
 
 
+def _snt_mlos_header(value):
+    label=re.sub(r'[^a-z0-9]','',str(value or '').lower())
+    return label in {'mlos','minlos','minimumlos','minstay','minimumstay','minlengthofstay','minimumlengthofstay','minlenofstay','minimumlenofstay'}
+
+
+def _strategy_restriction_columns(ws,upto_col=None):
+    if ws is None:return []
+    right=detect_strategy_columns(ws).get('trans_rev_ty')
+    end=min(ws.max_column,upto_col or ((right-1) if right else 80))
+    found=[]
+    exact={'RESTRICTION','RESTRICTIONS','RESTICTION','RESTICTIONS','RESTR','RESTRIC','LENGTHOFSTAY'}
+    for col in range(1,end+1):
+        values=[_strategy_resolve_header_value(ws,row,col) for row in (2,3,4)]
+        labels=values+[''.join(str(v or '') for v in values),''.join(str(v or '') for v in values[:2]),''.join(str(v or '') for v in values[1:])]
+        if any(_strategy_norm(label) in exact or 'RESTRICT' in _strategy_norm(label) or _snt_mlos_header(label) for label in labels):found.append(col)
+    return found
+
+
+def _strategy_rate_source_date(value):
+    try:
+        if value is None or pd.isna(value):return None
+        date=parse_any_date(value)
+        if date is None:
+            parsed=pd.to_datetime(value,errors='coerce')
+            if not pd.isna(parsed):date=parsed.date()
+        return date if isinstance(date,datetime.date) and 2000<=date.year<=2100 else None
+    except (ValueError,TypeError,OverflowError,AttributeError):return None
+
+
+def _strategy_year_label_roles(ws,candidates,aliases):
+    """Only assign marked current/LY roles when the header evidence is unique."""
+    marked=[]
+    for col,header in candidates:
+        years=[]
+        for row in (3,4):
+            text=str(_strategy_resolve_header_value(ws,row,col) or '').strip()
+            match=re.fullmatch(r'((?:19|20)\d{2})(?:\.0)?',text)
+            if match:years.append((int(match.group(1)),row))
+        if len(years)!=1:continue
+        year,row=years[0]
+        score=max((_strategy_rate_name_score(alias,header) for alias in aliases),default=0)
+        pure=not _strategy_norm(_strategy_rate_name(header))
+        if score>=70 or pure:marked.append((col,year,row,score,pure))
+    # A sole pair of year-only columns is a recognised rate display. Named
+    # pairs must both identify the selected hotel, never a competitor.
+    if len(marked)==2 and len(candidates)==2 and all(item[4] for item in marked):pair=marked
+    else:pair=[item for item in marked if item[3]>=70]
+    if len(pair)!=2:return None
+    if not all(item[4] for item in pair):
+        headers=dict(candidates)
+        def identity(item):
+            value=_strategy_rate_name(headers[item[0]])
+            return _strategy_norm(re.sub(r'\b(?:LY|STLY|LAST YEAR|PRIOR YEAR|THIS YEAR)\b',' ',value))
+        if identity(pair[0])!=identity(pair[1]):return None
+    pair.sort(key=lambda item:item[1])
+    if pair[1][1]-pair[0][1]!=1:return None
+    low,high=pair
+    return {'own':high[0],'ly':low[0],'own_year_row':high[2],'ly_year_row':low[2],'year_label_pair':True}
+
+
 def _strategy_rate_layout(ws,col_map=None,hotel_name=None):
     """Resolve current/LY hotel rates only inside the rate-shopping block."""
     col_map=col_map or detect_strategy_columns(ws)
@@ -4354,6 +4400,7 @@ def _strategy_rate_layout(ws,col_map=None,hotel_name=None):
     candidates=[];year_columns=[]
     for c in range(restriction+1,right):
         header=_strategy_header_text(ws,c,header_rows=(3,4))
+        if not header:header=_strategy_header_text(ws,c,header_rows=(2,))
         norm=_strategy_norm(header)
         if not header or '#' in header or 'CASINOBALLROOM' in norm:continue
         if c in (col_map.get('casino_ballroom'),col_map.get('casino_ballroom_ly')):continue
@@ -4387,9 +4434,19 @@ def _strategy_rate_layout(ws,col_map=None,hotel_name=None):
         scores.sort(reverse=True)
         if scores and (len(scores)==1 or scores[0][0]-scores[1][0]>=6):layout['own']=scores[0][1]
         if layout['own'] is None:
+            roles=_strategy_year_label_roles(ws,candidates,aliases)
+            if roles:layout.update(roles)
+        if layout['own'] is None:
             generic={'HOTELRATE','OWNRATE','OURRATE','BARRATE','CURRENTRATE','OURHOTEL','SELECTEDHOTEL'}
             own=[c for c,h in candidates if c not in year_columns and _strategy_norm(h) in generic]
             if len(own)==1:layout['own']=own[0]
+        if layout['own'] is None and 'FOXBERRY' in (_strategy_norm(name)+title):
+            # Foxberry's supplied corrected template uses APT as its displayed
+            # own-rate column. Match that header only inside its rate block;
+            # do not assume the first column after Restrictions for all hotels.
+            own=[c for c,h in candidates if c not in year_columns and _strategy_norm(h)=='APT']
+            if len(own)==1:layout['own']=own[0]
+    if layout.get('year_label_pair'):return layout
     if layout['own']:
         own_header=next(h for c,h in candidates if c==layout['own'])
         ranked=sorted([(_strategy_rate_name_score(own_header,h),c) for c,h in candidates if c in year_columns and c!=layout['own']],reverse=True)
@@ -4473,6 +4530,9 @@ def _strategy_rate_header_changes(wb,sheet_name,tracked_year,date_row_map,scope_
                 if value is not None and not is_formula(value) and (legacy_heading or current is None or current==value):
                     add(row,layout['own'],value,'Hotel rate — recover misplaced input')
                     add(row,old_col,None,'Clear misplaced hotel rate from room-type pricing')
+    elif layout.get('year_label_pair'):
+        add(layout['own_year_row'],layout['own'],tracked_year,'Hotel rate — current-year header')
+        add(layout['ly_year_row'],layout['ly'],tracked_year-1,'Hotel rate — last-year header')
     elif layout['ly']:
         col=layout['ly']
         row=next((r for r in (4,3) if re.fullmatch(r'(?:19|20)\d{2}(?:\.0)?',str(_strategy_resolve_header_value(ws,r,col) or '').strip())),None)
@@ -4861,14 +4921,7 @@ def _snt_rate_and_mlos_from_row(row):
                         rate = v
 
             if mlos is None:
-                is_mlos = (
-                    "minlengthofstay" in nh
-                    or "minimumlengthofstay" in nh
-                    or "minimumstay" in nh
-                    or "minstay" in nh
-                    or nh == "mlos"
-                    or "minlos" in nh
-                )
+                is_mlos = _snt_mlos_header(col)
                 if is_mlos and not any(part in nh for part in ('through','advance','maximum','maxstay')):
                     v = _snt_rate_numeric(val)
                     if v is not None:
@@ -4883,18 +4936,9 @@ def _snt_rate_and_mlos_from_row(row):
 
 
 def _find_restrictions_col(ws):
-    """Find the Strategy Restrictions destination column from rows 1-4.
+    columns=_strategy_restriction_columns(ws)
+    return columns[0] if len(columns)==1 else None
 
-    This avoids assuming a fixed column and supports Ashworth, where the
-    Casino Ballroom section can shift Restrictions to a different position.
-    """
-    if ws is None:
-        return None
-
-    for c in range(1,min(ws.max_column,80)+1):
-        label=re.sub(r'[^a-z]','',''.join(str(_strategy_resolve_header_value(ws,r,c) or '') for r in (3,4)).lower())
-        if ('rest' in label and 'tion' in label) or label in ('mlos','minlos','minimumstay','minstay','restr','restric','lengthofstay','minlengthofstay','minimumlengthofstay'):return c
-    return None
 
 
 def build_rates_change_plan(rate_df, wb, sheet_name, hotel_name=None):
@@ -4934,10 +4978,10 @@ def build_rates_change_plan(rate_df, wb, sheet_name, hotel_name=None):
     if not restric_col:
         warnings.append(f"Could not locate the Restrictions column for selected hotel '{effective_hotel_name or 'Unknown'}'; restrictions will not be changed.")
 
-    source_dates=rate_df['Date'].map(parse_any_date) if 'Date' in rate_df else pd.Series(dtype=object)
+    source_dates=rate_df['Date'].map(_strategy_rate_source_date) if 'Date' in rate_df else pd.Series(dtype=object)
     duplicate_dates=set(source_dates[source_dates.duplicated(keep=False)].dropna())
     if duplicate_dates:warnings.append(f'Rates & Restrictions: {len(duplicate_dates)} duplicate date(s) skipped; export one rate/room type per stay date.')
-    has_mlos_header=any(re.sub(r'[^a-z]','',str(c).lower()) in ('minlengthofstay','minimumlengthofstay','minimumstay','minstay','mlos','minlos') for c in rate_df.columns)
+    has_mlos_header=any(_snt_mlos_header(c) for c in rate_df.columns)
     usable_date_rows = 0
     usable_rate_rows = 0
     usable_restriction_rows = 0
@@ -4946,16 +4990,8 @@ def build_rates_change_plan(rate_df, wb, sheet_name, hotel_name=None):
         # SNT exports can represent Date as M/D/YYYY, ISO text, an Excel
         # date, or a pandas/datetime value depending on how the CSV was saved.
         # Use the app-wide parser instead of accepting only three string formats.
-        raw_date = row.get("Date", "")
-        d = parse_any_date(raw_date)
-        if d is None:
-            # pandas may stringify Timestamp values with a time suffix.
-            try:
-                parsed = pd.to_datetime(raw_date, errors="coerce")
-                if not pd.isna(parsed):
-                    d = parsed.date()
-            except Exception:
-                d = None
+        raw_date=row.get('Date','')
+        d=_strategy_rate_source_date(raw_date)
         if d is None or d in duplicate_dates:
             continue
         if d < scope_start or d > scope_end:
@@ -4989,6 +5025,11 @@ def build_rates_change_plan(rate_df, wb, sheet_name, hotel_name=None):
             })
 
     if rate_df is not None and len(rate_df):
+        if usable_date_rows==0:raise ValueError(f'Rates & Restrictions for {effective_hotel_name}: none of the uploaded stay dates match this Strategy tab. Check the export date range or remove the Rates & Restrictions upload.')
+        if usable_rate_rows and not hotel_col:
+            headers=', '.join(f'{get_column_letter(c)}: {h}' for c,h in _strategy_rate_layout(ws,hotel_name=effective_hotel_name)['candidates'])
+            raise ValueError(f'Rates & Restrictions for {effective_hotel_name}: prices were found, but no unique current-hotel rate column was identified. Run Setup & repairs → Rate mapping audit. Headers: '+(headers or 'rate-shopping boundary not identified'))
+        if has_mlos_header and not restric_col:raise ValueError(f'Rates & Restrictions for {effective_hotel_name}: the Restrictions/MLOS destination is missing or ambiguous. Run the Rate mapping audit before saving.')
         provided={d for d in source_dates if d is not None and d not in duplicate_dates}
         outside=[d for d in date_row_map if scope_start<=d<=scope_end and d not in provided]
         if outside:warnings.append(f'Rates & Restrictions: {len(outside)} Strategy date(s) are outside the uploaded daily data; those existing rate/restriction cells were not changed.')
@@ -27008,12 +27049,19 @@ def _snt_weekly_preview_rows(jobs):
 def _snt_prepare_weekly_jobs(jobs):
     # Every selected hotel participates in the same preview/save cycle.
     if not jobs or not all(job['ready'] for job in jobs):return [('error','Complete the selected hotels’ required uploads before previewing.')]
-    messages=[]
-    for job in jobs:
-        try:job['prepare']()
+    messages=[];total=len(jobs)
+    progress=st.progress(0.0,text='Preparing selected hotels…')
+    for index,job in enumerate(jobs):
+        def update_progress(message):
+            progress.progress(index/total,text=f"Hotel {index+1} of {total} · {job['hotel']} — {message}")
+        update_progress('Starting preview')
+        try:
+            job['prepare'](progress=update_progress)
+            progress.progress((index+1)/total,text=f"{job['hotel']} — preview prepared")
         except Exception as exc:
             st.session_state.pop(job['ui_key']+'drive_plans',None)
             messages.append(('error',job['hotel']+': '+str(exc)))
+            progress.progress((index+1)/total,text=f"{job['hotel']} — needs attention")
     return messages
 
 
@@ -27039,10 +27087,78 @@ def _snt_save_weekly_jobs(service,jobs):
     return messages
 
 
+def _audit_snt_rate_workbook(wb,hotel_name):
+    rows=[]
+    for sheet_name in STRATEGY_SHEETS:
+        if sheet_name not in wb.sheetnames:continue
+        ws=wb[sheet_name];layout=_strategy_rate_layout(ws,hotel_name=hotel_name)
+        dates=build_date_row_map(wb,sheet_name,fallback_to_wkone=False)
+        reasons=[]
+        if not layout['restriction']:reasons.append('Restrictions/MLOS header missing or ambiguous')
+        if not layout['own']:reasons.append('Current-hotel rate header missing or ambiguous')
+        if not dates:reasons.append('Daily date rows could not be identified')
+        rows.append({'Hotel':hotel_name,'Week':sheet_name,'Status':'Mapped' if not reasons else 'Needs review',
+            'Rate column':get_column_letter(layout['own']) if layout['own'] else '',
+            'Rate header':_strategy_header_text(ws,layout['own'],header_rows=(3,4)) if layout['own'] else '',
+            'Restrictions column':get_column_letter(layout['restriction']) if layout['restriction'] else '',
+            'First date':min(dates).isoformat() if dates else '', 'Last date':max(dates).isoformat() if dates else '',
+            'Date rows':len(dates),'Details':'; '.join(reasons),
+            'Available rate headers':'; '.join(f'{get_column_letter(c)}: {label}' for c,label in layout['candidates']) if reasons else ''})
+    return rows
+
+
+def _audit_snt_drive_rate_mappings(service,hotels,month,progress=None):
+    summary=[];details=[]
+    for i,(name,folder_id) in enumerate(hotels):
+        row={'Hotel':name,'Month':month.strftime('%b %Y'),'Status':'Needs review','Workbook':'','Weeks checked':0,'Rate columns':'','Restrictions columns':'','Details':''}
+        try:
+            if not folder_id:raise ValueError('No Drive folder is available for this hotel.')
+            result,error=_resolve_drive_workbook_session_cached(service,folder_id,name,'Strategy Report',month,force_refresh=True)
+            if error or not result:raise ValueError(error or 'No monthly Strategy workbook was found.')
+            file_id,file_name=result;row['Workbook']=file_name
+            # Read-only: no ensure/create, setup, upload or formatting functions.
+            raw=drive_download(service,file_id);wb=openpyxl.load_workbook(io.BytesIO(raw),data_only=False)
+            weeks=_audit_snt_rate_workbook(wb,name);details.extend(weeks)
+            row['Weeks checked']=len(weeks)
+            row['Rate columns']=', '.join(sorted({r['Rate column'] for r in weeks if r['Rate column']}))
+            row['Restrictions columns']=', '.join(sorted({r['Restrictions column'] for r in weeks if r['Restrictions column']}))
+            bad=[r for r in weeks if r['Status']!='Mapped']
+            row['Status']='Mapped' if weeks and not bad else 'Needs review'
+            row['Details']='; '.join(r['Week']+': '+r['Details'] for r in bad) or ('' if weeks else 'No Strategy week tabs were found.')
+        except Exception as exc:row['Details']=str(exc)
+        summary.append(row)
+        if progress:progress((i+1)/max(1,len(hotels)),name)
+    return summary,details
+
+
+def _render_snt_rate_mapping_audit(hotels):
+    st.markdown('**Rates & Restrictions mapping audit**')
+    st.caption('Read-only check of each hotel’s Strategy headers and daily date rows in Drive. Prices and MLOS values are checked against the actual uploaded dates during the normal weekly preview.')
+    by_name=dict(hotels);today=datetime.date.today();current=today.replace(day=1)
+    months=[(current-datetime.timedelta(days=1)).replace(day=1),current,(current+datetime.timedelta(days=32)).replace(day=1)]
+    month=st.selectbox('Report month',months,index=1,format_func=lambda d:d.strftime('%B %Y'),key='snt_rate_audit_month')
+    names=st.multiselect('Hotels to check',list(by_name),default=list(by_name),key='snt_rate_audit_hotels')
+    if st.button('Check rate mappings',type='primary',disabled=not names,key='snt_rate_audit_run'):
+        bar=st.progress(0.0)
+        try:
+            summary,details=_audit_snt_drive_rate_mappings(get_drive_service(),[(n,by_name[n]) for n in names],month,lambda value,message:bar.progress(value,text=message))
+            st.session_state['snt_rate_audit_results']=(summary,details)
+        except Exception as exc:st.error('Could not run the rate mapping audit: '+str(exc))
+        finally:bar.empty()
+    result=st.session_state.get('snt_rate_audit_results')
+    if result:
+        summary,details=result;st.dataframe(pd.DataFrame(summary),use_container_width=True,hide_index=True)
+        if details:
+            with st.expander('Week details',expanded=False):st.dataframe(pd.DataFrame(details),use_container_width=True,hide_index=True)
+        st.download_button('Download mapping audit',data=pd.DataFrame(details or summary).to_csv(index=False).encode(),file_name='snt_rate_mapping_audit.csv',mime='text/csv',key='snt_rate_audit_download')
+
+
 def _render_snt_setup_and_repairs(hotels,discovered_hotels=None):
-    task=st.selectbox('Setup or repair',['Monthly setup','Next-year ROB setup','December 2026 seasonal cleanup','Strategy historical audit'],key='snt_maintenance_task')
+    task=st.selectbox('Setup or repair',['Monthly setup','Next-year ROB setup','Rate mapping audit','December 2026 seasonal cleanup','Strategy historical audit'],key='snt_maintenance_task')
     by_name=dict(hotels)
-    if task=='December 2026 seasonal cleanup':
+    if task=='Rate mapping audit':
+        _render_snt_rate_mapping_audit(hotels)
+    elif task=='December 2026 seasonal cleanup':
         render_strategy_seasonal_cleanup(hotels)
     elif task=='Strategy historical audit':
         render_strategy_historical_audit(discovered_hotels if discovered_hotels is not None else get_hotels_from_drive())
@@ -27056,6 +27172,93 @@ def _render_snt_setup_and_repairs(hotels,discovered_hotels=None):
         get_hotels_from_drive.clear();_all_visible_folders.clear();st.rerun()
 
 
+class _WeeklyHotelInputs:
+    """Render one hotel's inputs while retaining closed panels' widget values."""
+    def __init__(self,prefix,visible=True):
+        self.visible=visible
+        self.storage_key='weekly_hotel_inputs_'+prefix
+        self.values=st.session_state.setdefault(self.storage_key,{})
+        self.session_state=st.session_state
+        self.rendered=st.session_state.setdefault(self.storage_key+'_rendered',set())
+
+    def _input(self,method,label,*args,**kwargs):
+        key=kwargs['key']
+        if key in st.session_state:self.values[key]=st.session_state[key]
+        if key not in self.values:
+            if method=='selectbox':
+                options=args[0] if args else kwargs.get('options',[])
+                index=kwargs.get('index',0)
+                default=options[index] if options and index is not None else None
+            else:default=kwargs.get('default') if method=='pills' else kwargs.get('value',False if method=='checkbox' else None)
+            self.values[key]=default
+        if not self.visible:
+            # Detach retained non-upload keys from Streamlit's widget cleanup.
+            if key in st.session_state:st.session_state[key]=self.values[key]
+            return self.values[key]
+        if key not in st.session_state and key in self.rendered:st.session_state[key]=self.values[key]
+        value=getattr(st,method)(label,*args,**kwargs)
+        self.rendered.add(key)
+        self.values[key]=value
+        return value
+
+    def pills(self,*args,**kwargs):return self._input('pills',*args,**kwargs)
+    def checkbox(self,*args,**kwargs):return self._input('checkbox',*args,**kwargs)
+    def selectbox(self,*args,**kwargs):return self._input('selectbox',*args,**kwargs)
+    def number_input(self,*args,**kwargs):return self._input('number_input',*args,**kwargs)
+
+    def file_uploader(self,label,**kwargs):
+        key=kwargs['key']
+        if st.session_state.get(key) is not None:self.values[key]=st.session_state[key]
+        if not self.visible:return self.values.get(key)
+        upload=st.file_uploader(label,on_change=_weekly_remember_upload,args=(self.storage_key,key),**kwargs)
+        if upload is not None:self.values[key]=upload
+        kept=self.values.get(key)
+        if upload is None and kept is not None:
+            st.caption('Uploaded: '+kept.name)
+            if st.button('Remove upload',key=key+'_remove_retained',help='Remove this hotel’s saved upload.'):
+                self.values.pop(key,None);st.rerun()
+        return kept
+
+    def forget(self,key):
+        self.values.pop(key,None);self.rendered.discard(key);st.session_state.pop(key,None)
+
+    def columns(self,spec,**kwargs):
+        if self.visible:return st.columns(spec,**kwargs)
+        from contextlib import nullcontext
+        return [nullcontext() for _ in range(spec if isinstance(spec,int) else len(spec))]
+
+    def popover(self,*args,**kwargs):
+        if self.visible:return st.popover(*args,**kwargs)
+        from contextlib import nullcontext
+        return nullcontext()
+
+    def caption(self,*args,**kwargs):
+        if self.visible:st.caption(*args,**kwargs)
+
+    def markdown(self,*args,**kwargs):
+        if self.visible:st.markdown(*args,**kwargs)
+
+
+def _weekly_remember_upload(storage_key,widget_key):
+    # The callback distinguishes removing a file from hiding its upload widget.
+    st.session_state.setdefault(storage_key,{})[widget_key]=st.session_state.get(widget_key)
+
+
+def _weekly_open_hotel(names,key):
+    if key not in st.session_state or (st.session_state[key] is not None and st.session_state[key] not in names):
+        st.session_state[key]=names[0] if names else None
+    return st.session_state[key]
+
+
+def _weekly_hotel_panel_header(name,key):
+    opened=st.session_state.get(key)==name
+    button_key=key+'_'+hashlib.sha256(name.encode()).hexdigest()[:16]
+    if st.button(('▾  ' if opened else '▸  ')+name,key=button_key,use_container_width=True):
+        st.session_state[key]=None if opened else name
+        st.rerun()
+    return opened
+
+
 def _render_snt_weekly_update(hotels,allowed_wbs,preview_mode=False,discovered_hotels=None):
     if not hotels:st.info('No StayNTouch hotels found.');return
     view=st.radio('StayNTouch workspace',['Weekly updates','Setup & repairs'],horizontal=True,key='weekly_snt_view',label_visibility='collapsed')
@@ -27067,10 +27270,14 @@ def _render_snt_weekly_update(hotels,allowed_wbs,preview_mode=False,discovered_h
     if valid!=previous:st.session_state['weekly_snt_hotels']=valid
     names=st.multiselect('Hotels to update',list(by_name),key='weekly_snt_hotels',placeholder='Select one or more hotels')
     jobs=[]
+    _weekly_open_hotel(names,'weekly_snt_open_hotel')
     for name in names:
         with st.container(border=True):
-            st.markdown('**'+name+'**')
-            try:jobs.append(_render_snt_weekly_property(name,by_name[name],allowed_wbs))
+            opened=_weekly_hotel_panel_header(name,'weekly_snt_open_hotel')
+            try:
+                job=_render_snt_weekly_property(name,by_name[name],allowed_wbs,inputs_visible=opened)
+                jobs.append(job)
+                if not opened:st.caption('Uploads ready' if job['ready'] else 'Still needed: '+job.get('needs','check inputs'))
             except Exception as exc:
                 st.error(name+': '+str(exc));jobs.append({'hotel':name,'ready':False,'current':False,'plans':{},'needs':'Check this hotel’s inputs'})
     signature=tuple((job.get('ui_key',job['hotel']),job.get('fingerprint')) for job in jobs)
@@ -27085,10 +27292,10 @@ def _render_snt_weekly_update(hotels,allowed_wbs,preview_mode=False,discovered_h
     all_ready=all(job['ready'] for job in jobs)
     all_previewed=all(job.get('current') and job.get('plans') for job in jobs)
     c1,c2=st.columns(2)
-    with c1:preview=st.button('Preview updates',key='weekly_snt_preview',type='primary',use_container_width=True,disabled=not all_ready)
-    with c2:save=st.button('Save to Drive',key='weekly_snt_save',use_container_width=True,disabled=not all_previewed)
+    with c1:preview=st.button('Preview updates',key='weekly_snt_preview',type='secondary' if all_previewed else 'primary',use_container_width=True,disabled=not all_ready)
+    with c2:save=st.button('Save to Drive',key='weekly_snt_save',type='primary' if all_previewed else 'secondary',use_container_width=True,disabled=not all_previewed)
     if preview:
-        with st.spinner('Preparing workbook previews...'):messages=_snt_prepare_weekly_jobs(jobs)
+        messages=_snt_prepare_weekly_jobs(jobs)
         st.session_state['weekly_snt_messages']=messages;st.rerun()
     if save:
         with st.spinner('Saving prepared updates...'):messages=_snt_save_weekly_jobs(get_drive_service(),jobs)
@@ -27106,6 +27313,7 @@ def _render_snt_weekly_update(hotels,allowed_wbs,preview_mode=False,discovered_h
             selected=st.selectbox('Report',list(choices),key='weekly_snt_preview_detail')
             job,plan=choices[selected]
             st.caption(plan['file_name']+' — '+plan['sheet'])
+            for diagnostic in plan.get('diagnostics',[]):st.caption(diagnostic)
             for notice in plan.get('warnings',[]):st.warning(notice)
             st.dataframe([{'Change':c['label'],'Row':c['row'],'Column':c['col'],'Value':str(c['new_value']) if c['new_value'] is not None else '',
                            'Status':'Skipped: '+str(c['skip_reason']) if c.get('skip_reason') else 'Will update'} for c in plan['changes']],use_container_width=True,hide_index=True)
@@ -27205,10 +27413,14 @@ def render_hilton_update(hotels):
             st.caption('Properties in this upload: '+', '.join(sorted(context['srp'])))
             for line in (filters or {}).get('lines',[]):st.write(line)
     cards=[]
+    _weekly_open_hotel(names,'weekly_hil_open_hotel')
     for name in names:
         with st.container(border=True):
-            st.markdown('**'+name+'**')
-            try:cards.append(_render_hilton_weekly_property([(name,by_name[name])],shared_srp_file=shared_srp,shared_srp_context=context))
+            opened=_weekly_hotel_panel_header(name,'weekly_hil_open_hotel')
+            try:
+                card=_render_hilton_weekly_property([(name,by_name[name])],shared_srp_file=shared_srp,shared_srp_context=context,inputs_visible=opened)
+                cards.append(card)
+                if not opened:st.caption('Uploads ready' if card['ready'] else 'Still needed: '+card.get('needs','check inputs'))
             except Exception as exc:
                 st.error(name+': '+str(exc));cards.append({'hotel':name,'ready':False,'current':False,'jobs':[],'blocked':False,'needs':'Check this hotel’s inputs'})
     signature=tuple((card.get('ui_key',card['hotel']),card.get('fingerprint')) for card in cards)
@@ -27220,8 +27432,8 @@ def render_hilton_update(hotels):
     all_ready=all(card['ready'] for card in cards)
     all_current=all(card['current'] and card['jobs'] and not card['blocked'] for card in cards)
     left,right=st.columns(2)
-    with left:preview=st.button('Preview updates',key='weekly_hil_preview',type='primary',use_container_width=True,disabled=not all_ready)
-    with right:save=st.button('Save to Drive',key='weekly_hil_save',use_container_width=True,disabled=not all_current)
+    with left:preview=st.button('Preview updates',key='weekly_hil_preview',type='secondary' if all_current else 'primary',use_container_width=True,disabled=not all_ready)
+    with right:save=st.button('Save to Drive',key='weekly_hil_save',type='primary' if all_current else 'secondary',use_container_width=True,disabled=not all_current)
     if preview:
         with st.spinner('Preparing workbook previews...'):messages=_hilton_prepare_weekly_jobs(cards)
         st.session_state['weekly_hil_messages']=messages;st.rerun()
@@ -27377,47 +27589,51 @@ def _render_snt_month_setup(hotels):
 
 
 
-def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=False,batch_preview=False,batch_apply=False):
+def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=False,batch_preview=False,batch_apply=False,inputs_visible=True):
     # A property only collects inputs and exposes its established build/save
     # operations. The workspace renders the single shared pair of actions.
     ui_key='weekly_snt_'+hashlib.sha256((hotel_name+'|'+str(hotel_id or '')).encode()).hexdigest()[:16]+'_'
     hotel_sel=hotel_name;hotel_id_map={hotel_name:hotel_id}
-    wb_sels=st.pills('Reports to update',allowed_wbs,selection_mode='multi',default=allowed_wbs,key=ui_key+'drive_wb') or []
-    core_cols=st.columns(2 if 'Strategy Report' in wb_sels else 1)
-    with core_cols[0]:drive_csv=st.file_uploader('Business on the Books',type=['csv','xlsx'],key=ui_key+f'drive_csv_{hotel_sel}')
+    ui=_WeeklyHotelInputs(ui_key,inputs_visible)
+    wb_sels=ui.pills('Reports to update',allowed_wbs,selection_mode='multi',default=allowed_wbs,key=ui_key+'drive_wb') or []
+    core_cols=ui.columns(2 if 'Strategy Report' in wb_sels else 1)
+    with core_cols[0]:drive_csv=ui.file_uploader('Business on the Books',type=['csv','xlsx'],key=ui_key+f'drive_csv_{hotel_sel}')
     drive_rate_csv=drive_lighthouse_xlsx=drive_npu_compare_csv=None
     if 'Strategy Report' in wb_sels:
-        with core_cols[1]:drive_rate_csv=st.file_uploader('Rates & Restrictions',type=['csv','xlsx'],key=ui_key+f'drive_rate_csv_{hotel_sel}')
+        with core_cols[1]:drive_rate_csv=ui.file_uploader('Rates & Restrictions',type=['csv','xlsx'],key=ui_key+f'drive_rate_csv_{hotel_sel}')
     has_comparison='ROB' in wb_sels and 'margaritaville' in hotel_sel.lower()
     if 'Strategy Report' in wb_sels or has_comparison:
-        with st.popover('Additional reports'):
+        with ui.popover('Additional reports'):
             if 'Strategy Report' in wb_sels:
-                drive_lighthouse_xlsx=st.file_uploader('Lighthouse competitor rates · optional',type=['xlsx'],key=ui_key+f'drive_lighthouse_{hotel_sel}')
+                drive_lighthouse_xlsx=ui.file_uploader('Lighthouse competitor rates · optional',type=['xlsx'],key=ui_key+f'drive_lighthouse_{hotel_sel}')
             if has_comparison:
-                drive_npu_compare_csv=st.file_uploader('Occupancy Statistics · unpicked group revenue',type=['xlsx'],key=ui_key+f'drive_npu_compare_{hotel_sel}')
+                drive_npu_compare_csv=ui.file_uploader('Occupancy Statistics · unpicked group revenue',type=['xlsx'],key=ui_key+f'drive_npu_compare_{hotel_sel}')
     strategy_calendar_mode='auto';strategy_closed=False;strategy_week='Automatic';forecast_months_out=0
     if 'Strategy Report' in wb_sels:
-        strategy_closed=st.checkbox('Hotel has closed for the season — start Strategy on April 1',value=False,key=ui_key+'drive_strategy_closed')
+        strategy_closed=ui.checkbox('Hotel has closed for the season — start Strategy on April 1',value=False,key=ui_key+'drive_strategy_closed')
     if any(t in wb_sels for t in ('Strategy Report','Forecast')):
-        with st.popover('Report options'):
+        with ui.popover('Report options'):
             if 'Forecast' in wb_sels:
-                forecast_months_out=st.number_input('Future forecast months',min_value=0,max_value=12,value=1,step=1,key=ui_key+'drive_fcst_months_out',help='0 updates this month only. Missing monthly workbooks are created as needed.')
+                forecast_months_out=ui.number_input('Future forecast months',min_value=0,max_value=12,value=1,step=1,key=ui_key+'drive_fcst_months_out',help='0 updates this month only. Missing monthly workbooks are created as needed.')
             if 'Strategy Report' in wb_sels:
-                strategy_week=st.selectbox('Strategy week',['Automatic']+STRATEGY_SHEETS,key=ui_key+'drive_strategy_week')
+                strategy_week=ui.selectbox('Strategy week',['Automatic']+STRATEGY_SHEETS,key=ui_key+'drive_strategy_week')
 
     build_notices=[]
     def _snt_build_notice(kind,message):
         build_notices.append((kind,str(message)));getattr(st,kind)(message)
 
-    def build_all_plans(svc, hotel_sel, hotel_id, wb_sels, df, rate_df, forecast_months_out=0, npu_compare_df=None, lighthouse_data=None, strategy_calendar_mode='auto', strategy_closed=False, strategy_week='Automatic'):
+    def build_all_plans(svc, hotel_sel, hotel_id, wb_sels, df, rate_df, forecast_months_out=0, npu_compare_df=None, lighthouse_data=None, strategy_calendar_mode='auto', strategy_closed=False, strategy_week='Automatic',progress=None):
+        def report_progress(message):
+            if progress:progress(message)
         today = datetime.date.today()
         current_month = today.replace(day=1)
         all_plans = {}
         grp_npu_rev_override = compute_grp_npu_rev_override(df, npu_compare_df)
         prev_month_sr_wb = None
         ly_sr_wb = None
-        strategy_history_pool=[]
+        strategy_history_pool=[];strategy_diagnostics=[]
         if 'Strategy Report' in wb_sels:
+            report_progress('Finding earlier Strategy reports')
             prev_month_dt = (current_month - datetime.timedelta(days=1)).replace(day=1)
             ly_month_dt = current_month.replace(year=current_month.year - 1)
             prev_month_sr_wb = _load_wb_from_drive(svc, hotel_id, hotel_sel, 'Strategy Report', prev_month_dt, data_only=False)
@@ -27427,8 +27643,9 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
                 history_month=datetime.date(serial//12,serial%12+1,1)
                 book=ly_sr_wb if offset==0 else _load_wb_from_drive(svc,hotel_id,hotel_sel,'Strategy Report',history_month)
                 if book is not None:strategy_history_pool.append((history_month.strftime('%Y-%m'),book))
-            st.info(f"Strategy references · Previous month ({prev_month_dt:%b %Y}): {('found' if prev_month_sr_wb else 'not found — Last Week OTB will stay blank')} · Last year ({ly_month_dt:%b %Y}): {('found' if ly_sr_wb else 'not found; adjacent-month snapshots checked')}")
+            strategy_diagnostics.append(f"Strategy references · Previous month ({prev_month_dt:%b %Y}): {('found' if prev_month_sr_wb else 'not found — Last Week OTB will stay blank')} · Last year ({ly_month_dt:%b %Y}): {('found' if ly_sr_wb else 'not found; adjacent-month snapshots checked')}")
         for wb_type in wb_sels:
+            report_progress('Preparing '+('Strategy' if wb_type=='Strategy Report' else wb_type))
             created_now = False
             if wb_type == NEXT_YEAR_ROB_TYPE:
                 report_month = current_month
@@ -27467,6 +27684,7 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
                 if strategy_week!='Automatic':
                     if strategy_week not in avail:raise ValueError('Selected Strategy week is not present in this workbook.')
                     sheet=strategy_week
+                report_progress(f'Preparing Strategy · Week {STRATEGY_SHEETS.index(sheet)+1}')
                 strategy_context=_strategy_prepare_calendar(wb,sheet,today,df,ly_sr_wb,strategy_calendar_mode,strategy_closed)
                 strategy_scope_start = strategy_context['start']
                 strategy_scope_end = strategy_context['end']
@@ -27483,7 +27701,7 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
                     bob_summary = f' · BOB daily rows: {bob_daily}'
                 else:
                     bob_summary = ' · BOB file not loaded'
-                st.info(f'Strategy Report: **{file_name}** → **{sheet}** · {date_summary}{bob_summary}')
+                strategy_diagnostics.append(f'Strategy Report: {file_name} → {sheet} · {date_summary}{bob_summary}')
                 if not own_debug:
                     _snt_build_notice('warning',f'{sheet}: date rows could not be mapped on this tab, so daily Strategy values may not populate.')
                 wb._strategy_history_pool=strategy_history_pool
@@ -27495,10 +27713,12 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
                 if strategy_context.get('formula_issues'):warnings.append('Seasonal formula review needed: '+', '.join(item['cell'] for item in strategy_context['formula_issues'][:12])+'. These formulas could not be moved safely and were left blank; other uploaded inputs can still be previewed.')
                 if strategy_context.get('missing_history_days'):warnings.append(f"STLY source has no daily figures for {strategy_context['missing_history_days']} operating-season date(s); those cells remain blank. Missing printed dates are inferred only across existing daily rows.")
                 if rate_df is not None:
+                    report_progress('Matching rates and restrictions')
                     rate_changes, rate_warnings = build_rates_change_plan(rate_df, wb, sheet, hotel_name=hotel_sel)
                     changes += rate_changes
                     warnings += rate_warnings
                 if lighthouse_data is not None:
+                    report_progress('Adding competitor rates')
                     lh_changes, lh_warnings = build_lighthouse_compset_change_plan(lighthouse_data, wb, sheet, hotel_sel)
                     changes += lh_changes
                     warnings += lh_warnings
@@ -27524,16 +27744,19 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
             if wb_type=='Strategy Report':
                 original_strategy_bytes=wb_bytes;prepared=io.BytesIO();wb.save(prepared);wb_bytes=prepared.getvalue()
             all_plans[wb_type] = {'file_id': file_id, 'file_name': file_name, 'wb_bytes': wb_bytes, 'source_revision': source_revision, 'sheet': sheet, 'changes': changes, 'warnings': warnings}
-            if original_strategy_bytes is not None:all_plans[wb_type]['original_wb_bytes']=original_strategy_bytes
+            if original_strategy_bytes is not None:
+                all_plans[wb_type]['original_wb_bytes']=original_strategy_bytes
+                all_plans[wb_type]['diagnostics']=list(strategy_diagnostics)
         if 'Forecast' in wb_sels and int(forecast_months_out or 0) > 0:
             base_month = datetime.date.today().replace(day=1)
             for offset in range(1, int(forecast_months_out or 0) + 1):
                 absolute = base_month.year * 12 + (base_month.month - 1) + offset
                 target_year, target_month0 = divmod(absolute, 12)
                 future_month_dt = datetime.date(target_year, target_month0 + 1, 1)
+                report_progress(f'Preparing {future_month_dt:%B} forecast')
                 fm_result, fm_err = resolve_drive_workbook(svc, hotel_id, hotel_sel, 'Forecast', month_date=future_month_dt)
                 if fm_err:
-                    st.info(f'{future_month_dt:%B %Y} Forecast not found — creating from Forecast template...')
+                    report_progress(f'Creating {future_month_dt:%B} forecast')
                     created_name, setup_err = setup_new_forecast_month(svc, hotel_id, hotel_sel, future_month_dt)
                     if setup_err and (not created_name):
                         _snt_build_notice('warning',f'{future_month_dt:%B %Y} Forecast: {setup_err}')
@@ -27542,7 +27765,7 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
                         if setup_err:
                             _snt_build_notice('warning',setup_err)
                         else:
-                            st.success(f'Created **{created_name}** for {future_month_dt:%B %Y}.')
+                            report_progress(f'Preparing {future_month_dt:%B} forecast')
                         fm_result, fm_err = resolve_drive_workbook(svc, hotel_id, hotel_sel, 'Forecast', month_date=future_month_dt)
                         if fm_err:
                             _snt_build_notice('warning',f'Still could not find {future_month_dt:%B %Y} Forecast after creation: {fm_err}')
@@ -27616,12 +27839,13 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
             del st.session_state[ui_key + 'undo_snapshot']
         return (saved, errors)
     ready=bool(drive_csv and wb_sels and hotel_id)
-    source_fingerprint=_weekly_upload_fingerprint({'snapshot_policy':'seasonal_formula_rebase_v5','strategy_calendar':strategy_calendar_mode,'strategy_closed':strategy_closed,'strategy_week':strategy_week,'as_of':datetime.date.today(),'hotel':hotel_name,'folder':hotel_id,'workbooks':wb_sels,'bob':drive_csv,'rates':drive_rate_csv,'lighthouse':drive_lighthouse_xlsx,'npu':drive_npu_compare_csv,'forecast_months':forecast_months_out})
+    source_fingerprint=_weekly_upload_fingerprint({'snapshot_policy':'snt_rate_validation_v7','strategy_calendar':strategy_calendar_mode,'strategy_closed':strategy_closed,'strategy_week':strategy_week,'as_of':datetime.date.today(),'hotel':hotel_name,'folder':hotel_id,'workbooks':wb_sels,'bob':drive_csv,'rates':drive_rate_csv,'lighthouse':drive_lighthouse_xlsx,'npu':drive_npu_compare_csv,'forecast_months':forecast_months_out})
     if st.session_state.get(ui_key+'drive_preview_fingerprint')!=source_fingerprint:
         for suffix in ('drive_plans','drive_preview_missing','drive_preparation_notices'):st.session_state.pop(ui_key+suffix,None)
     plans=st.session_state.get(ui_key+'drive_plans',{})
 
-    def prepare_current_preview():
+    def prepare_current_preview(progress=None):
+        if progress:progress('Reading uploads')
         st.session_state.pop(ui_key+'drive_plans',None)
         for uploaded in (drive_csv,drive_npu_compare_csv):
             if uploaded is not None:uploaded.seek(0)
@@ -27630,7 +27854,7 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
         lighthouse_data=parse_lighthouse_rates_xlsx(drive_lighthouse_xlsx.getvalue()) if drive_lighthouse_xlsx else None
         npu_compare_df=parse_bob_source(drive_npu_compare_csv) if drive_npu_compare_csv else None
         build_notices.clear()
-        prepared=build_all_plans(get_drive_service(),hotel_sel,hotel_id,wb_sels,df,rate_df,forecast_months_out,npu_compare_df,lighthouse_data,strategy_calendar_mode,strategy_closed,strategy_week)
+        prepared=build_all_plans(get_drive_service(),hotel_sel,hotel_id,wb_sels,df,rate_df,forecast_months_out,npu_compare_df,lighthouse_data,strategy_calendar_mode,strategy_closed,strategy_week,progress=progress)
         expected=list(wb_sels)
         if 'Forecast' in wb_sels:
             future=datetime.date.today().replace(day=1)
@@ -27662,10 +27886,11 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
             'undo':lambda:undo_all_changes(get_drive_service()),'undo_available':bool(st.session_state.get(ui_key+'undo_snapshot'))}
 
 
-def _render_hilton_weekly_property(hotels,shared_srp_file,shared_srp_context=None,batch_preview=False,batch_apply=False):
+def _render_hilton_weekly_property(hotels,shared_srp_file,shared_srp_context=None,batch_preview=False,batch_apply=False,inputs_visible=True):
     if not hotels:return None
     selected=list(hotels);name,fid=selected[0]
     ui_key='weekly_hil_'+hashlib.sha256((name+'|'+str(fid or '')).encode()).hexdigest()[:16]+'_'
+    ui=_WeeklyHotelInputs(ui_key,inputs_visible)
     context=shared_srp_context if shared_srp_context is not None else _hilton_shared_srp_context(shared_srp_file)
     valid_srp=bool(shared_srp_file is not None and context and not context.get('error'))
     srp=context.get('srp',{}) if valid_srp else {};srp_filters=context.get('filters') if valid_srp else None
@@ -27673,43 +27898,43 @@ def _render_hilton_weekly_property(hotels,shared_srp_file,shared_srp_context=Non
     hilton_as_of=(srp_filters or {}).get('run_date') or datetime.date.today()
     hilton_workbooks=portfolio_workbook_options('Hilton')
     hilton_default_workbooks=[w for w in hilton_workbooks if w!=NEXT_YEAR_ROB_TYPE]
-    wb_sels=st.pills('Reports to update',hilton_workbooks,selection_mode='multi',default=hilton_default_workbooks,key=ui_key+'hil_wb') or []
+    wb_sels=ui.pills('Reports to update',hilton_workbooks,selection_mode='multi',default=hilton_default_workbooks,key=ui_key+'hil_wb') or []
     hil_forecast_months_out=0
     if 'Forecast' in wb_sels:
-        with st.popover('Report options'):
-            hil_forecast_months_out=st.number_input('Future forecast months',min_value=0,max_value=12,value=1,step=1,key=ui_key+'hil_fcst_months_out',help='0 updates this month only.')
-    wash_files={name:st.file_uploader('Group Wash · '+name,type=['xlsx'],key=ui_key+f'hil_wash_{fid}')}
+        with ui.popover('Report options'):
+            hil_forecast_months_out=ui.number_input('Future forecast months',min_value=0,max_value=12,value=1,step=1,key=ui_key+'hil_fcst_months_out',help='0 updates this month only.')
+    wash_files={name:ui.file_uploader('Group Wash · '+name,type=['xlsx'],key=ui_key+f'hil_wash_{fid}')}
     hilton_manual_mtd={}
     if 'ROB' in wb_sels:
         prior_asof=st.session_state.get(ui_key+'daily_entry_asof')
         daily_suffixes=('total_rooms','total_revenue','group_rooms','group_revenue','perm_rooms','perm_revenue')
         if valid_srp:
             if prior_asof is not None and prior_asof!=hilton_as_of:
-                for suffix in daily_suffixes:st.session_state.pop(ui_key+f'hil_daily_{suffix}_{fid}',None)
-                st.caption('The SRP date changed. Enter Daily actuals for the new cutoff.')
+                for suffix in daily_suffixes:ui.forget(ui_key+f'hil_daily_{suffix}_{fid}')
+                ui.caption('The SRP date changed. Enter Daily actuals for the new cutoff.')
             st.session_state[ui_key+'daily_entry_asof']=hilton_as_of
         t2=hilton_as_of-datetime.timedelta(days=2)
-        st.markdown(f'**Daily actuals through {t2:%b %d, %Y} (T−2)**' if valid_srp else '**Daily actuals · upload SRP to establish the cutoff**')
+        ui.markdown(f'**Daily actuals through {t2:%b %d, %Y} (T−2)**' if valid_srp else '**Daily actuals · upload SRP to establish the cutoff**')
         vals={}
         def daily_input(label,suffix,money=False):
             kwargs={'min_value':0.0,'value':None,'step':100.0 if money else 1.0,'key':ui_key+f'hil_daily_{suffix}_{fid}','disabled':not valid_srp}
             if money:kwargs['format']='%.2f'
-            return st.number_input(label,**kwargs)
-        c1,c2=st.columns(2)
+            return ui.number_input(label,**kwargs)
+        c1,c2=ui.columns(2)
         with c1:vals['total_rooms']=daily_input('Total room nights','total_rooms')
         with c2:vals['total_revenue']=daily_input('Total revenue','total_revenue',True)
-        c1,c2=st.columns(2)
+        c1,c2=ui.columns(2)
         with c1:vals['group_rooms']=daily_input('Group room nights','group_rooms')
         with c2:vals['group_revenue']=daily_input('Group revenue','group_revenue',True)
         permanent_enabled=_hilton_has_permanent_rooms(name)
         vals['permanent_rooms']=vals['permanent_revenue']=None
         if permanent_enabled:
-            c1,c2=st.columns(2)
+            c1,c2=ui.columns(2)
             with c1:vals['permanent_rooms']=daily_input('Permanent room nights','perm_rooms')
             with c2:vals['permanent_revenue']=daily_input('Permanent revenue','perm_revenue',True)
         hilton_manual_mtd[name]={**vals,'permanent_enabled':permanent_enabled,'through':t2}
     codes={n:_match_inncode(n,srp) for n,_ in selected} if valid_srp else {}
-    if codes.get(name):st.caption('Matched SRP property: '+codes[name])
+    if codes.get(name):ui.caption('Matched SRP property: '+codes[name])
     needs=[]
     if not fid:needs.append('Drive folder')
     if not wb_sels:needs.append('select reports')
@@ -29415,11 +29640,8 @@ if test_mode:
 # ── Main menu ────────────────────────────────────────────────────────────────
 # A landing page of two cards, then that section's tools as tabs.
 #
-# Streamlit runs the whole script top to bottom on every interaction, so the
-# tool bodies further down execute whichever section is open. The ones that
-# belong to the section you are NOT in are pointed at a placeholder, which is
-# emptied at the end of the file — they run, as they always have, but nothing
-# of theirs reaches the page.
+# Create and render only the selected section's tabs. Both sections remain
+# available through the main menu.
 SECTION_REVENUE = "Revenue Management"
 SECTION_FINANCIAL = "Financial Tools"
 
@@ -29499,11 +29721,6 @@ with _back:
         st.rerun()
 with _title:
     st.markdown(f"#### {_section}")
-
-# Whichever section is not open is built into this placeholder and wiped at the
-# end of the file.
-_offstage = st.empty()
-_offstage_box = _offstage.container()
 
 BEST_WESTERN_MONTHLY_HOTELS = {
     "RUTLAND": "1jdD4DP01HPHAPO0jsZv-5IptyDSqgv6E",
@@ -29928,69 +30145,66 @@ def render_strategy_historical_audit(discovered_hotels):
 if _section == SECTION_REVENUE:
     tab_weekly, tab_ancillary, tab_ooo, tab_yearly = st.tabs(
         ["Weekly Workbook Update", "Ancillary Revenue", "Monthly OOO Report", "Yearly Setup"])
-    with _offstage_box:
-        tab_pl, tab_projection = st.tabs(["P&L Spreadsheet", "1-Year Projection"])
 else:
     tab_pl, tab_projection = st.tabs(["P&L Spreadsheet", "1-Year Projection"])
-    with _offstage_box:
-        tab_weekly, tab_ancillary, tab_ooo, tab_yearly = st.tabs(
-            ["Weekly Workbook Update", "Ancillary Revenue", "Monthly OOO Report", "Yearly Setup"])
 
-with tab_yearly:
-    st.header("Yearly Setup")
-    render_annual_revenue_setup()
+if _section == SECTION_REVENUE:
+    with tab_yearly:
+        st.header("Yearly Setup")
+        render_annual_revenue_setup()
 
-with tab_weekly:
-    st.divider()
-    # ── Google Drive Update ───────────────────────────────────────────────────────
-    col_title, col_month = st.columns([5, 2])
-    with col_title:
-        st.header("Weekly Workbook Update")
-    with col_month:
-        st.write("")
-        st.write("")
-        st.caption(f"📅 Current month: **{datetime.date.today().strftime('%B %Y')}**")
+if _section == SECTION_REVENUE:
+    with tab_weekly:
+        st.divider()
+        # ── Google Drive Update ───────────────────────────────────────────────────────
+        col_title, col_month = st.columns([5, 2])
+        with col_title:
+            st.header("Weekly Workbook Update")
+        with col_month:
+            st.write("")
+            st.write("")
+            st.caption(f"📅 Current month: **{datetime.date.today().strftime('%B %Y')}**")
 
-    all_discovered = get_hotels_from_drive()
+        all_discovered = get_hotels_from_drive()
 
-    # Portfolio-wide Strategy historical validation/repair. This is deliberately
-    # separate from the normal weekly update so an audit can be run read-only
-    # before any workbook is touched.
-    # Each portfolio's data arrives in a different export, so they get their own
-    # tab rather than sharing one hotel list.
-    portfolio = st.radio("Portfolio", PORTFOLIOS, horizontal=True, key="drive_portfolio")
-    if portfolio not in ('Stay In Touch','Hilton'):render_strategy_historical_audit(all_discovered)
+        # Portfolio-wide Strategy historical validation/repair. This is deliberately
+        # separate from the normal weekly update so an audit can be run read-only
+        # before any workbook is touched.
+        # Each portfolio's data arrives in a different export, so they get their own
+        # tab rather than sharing one hotel list.
+        portfolio = st.radio("Portfolio", PORTFOLIOS, horizontal=True, key="drive_portfolio")
+        if portfolio not in ('Stay In Touch','Hilton'):render_strategy_historical_audit(all_discovered)
 
-    if portfolio == "Best Western":
-        render_best_western_monthly_setup()
-        st.stop()
+        if portfolio == "Best Western":
+            render_best_western_monthly_setup()
+            st.stop()
 
-    hotels = hotels_in_portfolio(portfolio, all_discovered)
-    hotel_names = [h[0] for h in hotels]
-    hotel_id_map = {h[0]: h[1] for h in hotels}
-    allowed_wbs = portfolio_workbook_options(portfolio)
+        hotels = hotels_in_portfolio(portfolio, all_discovered)
+        hotel_names = [h[0] for h in hotels]
+        hotel_id_map = {h[0]: h[1] for h in hotels}
+        allowed_wbs = portfolio_workbook_options(portfolio)
 
-    missing = portfolio_hotels_missing(portfolio, all_discovered)
-    if missing:
-        who = service_account_email() or "the service account"
-        st.warning(
-            f"**No Drive folder found for:** {', '.join(missing)}\n\n"
-            f"They are still listed below and can be selected, but a run will "
-            f"stop with an error until this is sorted. This app signs in as "
-            f"`{who}` — that is the address a folder has to be shared with, and "
-            f"sharing with a different service account has no effect here."
-        )
-        with st.expander("Check what the app can actually see"):
-            render_folder_diagnostic(portfolio, missing)
+        missing = portfolio_hotels_missing(portfolio, all_discovered)
+        if missing:
+            who = service_account_email() or "the service account"
+            st.warning(
+                f"**No Drive folder found for:** {', '.join(missing)}\n\n"
+                f"They are still listed below and can be selected, but a run will "
+                f"stop with an error until this is sorted. This app signs in as "
+                f"`{who}` — that is the address a folder has to be shared with, and "
+                f"sharing with a different service account has no effect here."
+            )
+            with st.expander("Check what the app can actually see"):
+                render_folder_diagnostic(portfolio, missing)
 
-    if portfolio == "Hilton":
-        render_hilton_update(hotels)
-        st.stop()
-    if portfolio == "IHG":
-        render_ihg_update(hotels)
-        st.stop()
+        if portfolio == "Hilton":
+            render_hilton_update(hotels)
+            st.stop()
+        if portfolio == "IHG":
+            render_ihg_update(hotels)
+            st.stop()
 
-    _render_snt_weekly_update(hotels,allowed_wbs,discovered_hotels=all_discovered)
+        _render_snt_weekly_update(hotels,allowed_wbs,discovered_hotels=all_discovered)
 
 
 
@@ -32484,363 +32698,363 @@ def _render_arev_status_brand_tab(brand, properties, *, use_oaky=False, use_nor1
                 except Exception as e:
                     st.error(f"Could not undo the multi-month ancillary Drive save: {e}")
 
-with tab_ancillary:
-    st.subheader("Ancillary Revenue Report Builder")
-    (arev_hilton_tab, arev_independent_tab, arev_ihg_tab, arev_marriott_tab, arev_best_western_tab, arev_margaritaville_tab) = st.tabs([
-        "Hilton", "Independent", "IHG", "Marriott", "Best Western", "Margaritaville"
-    ])
+if _section == SECTION_REVENUE:
+    with tab_ancillary:
+        st.subheader("Ancillary Revenue Report Builder")
+        (arev_hilton_tab, arev_independent_tab, arev_ihg_tab, arev_marriott_tab, arev_best_western_tab, arev_margaritaville_tab) = st.tabs([
+            "Hilton", "Independent", "IHG", "Marriott", "Best Western", "Margaritaville"
+        ])
 
-    with arev_hilton_tab:
-        _render_arev_hilton_tab()
-    with arev_independent_tab:
-        _render_arev_independent_tab()
-    with arev_ihg_tab:
-        _render_arev_status_brand_tab("IHG", ["Manchester", "Salem", "Weirton"], use_nor1=True)
-    with arev_marriott_tab:
-        _render_arev_status_brand_tab("Marriott", ["Macon", "Tampa"])
-    with arev_best_western_tab:
-        _render_arev_status_brand_tab("Best Western", ["Rutland", "Springfield"])
-    with arev_margaritaville_tab:
-        _render_margaritaville_weekly_tab()
+        with arev_hilton_tab:
+            _render_arev_hilton_tab()
+        with arev_independent_tab:
+            _render_arev_independent_tab()
+        with arev_ihg_tab:
+            _render_arev_status_brand_tab("IHG", ["Manchester", "Salem", "Weirton"], use_nor1=True)
+        with arev_marriott_tab:
+            _render_arev_status_brand_tab("Marriott", ["Macon", "Tampa"])
+        with arev_best_western_tab:
+            _render_arev_status_brand_tab("Best Western", ["Rutland", "Springfield"])
+        with arev_margaritaville_tab:
+            _render_margaritaville_weekly_tab()
 
-with tab_ooo:
-    st.caption(
-        "Pulls the Sell-Out Efficiency Report straight from Drive, adds a bright-green "
-        "summary tab — right after the Report tab (2nd tab on the sheet), named e.g. "
-        "'JUL 2026' — totaling each property's End. OOO Rooms across every daily tab in "
-        "the selected month, with an ADR column pulled from that property's own ROB "
-        "(Week 1 of the following month, using the reporting month and year), "
-        "and writes it back to Drive. The file is never re-saved through openpyxl, so the "
-        "macro buttons on every existing tab are left completely untouched."
-    )
-
-    today = datetime.date.today()
-    ooo_cur_month_dt  = today.replace(day=1)
-    ooo_prev_month_dt = (ooo_cur_month_dt - datetime.timedelta(days=1)).replace(day=1)
-    ooo_next_month_dt = (ooo_cur_month_dt + datetime.timedelta(days=32)).replace(day=1)
-    ooo_month_options = {
-        ooo_prev_month_dt.strftime("%B %Y"): ooo_prev_month_dt,
-        ooo_cur_month_dt.strftime("%B %Y"):  ooo_cur_month_dt,
-        ooo_next_month_dt.strftime("%B %Y"): ooo_next_month_dt,
-    }
-    ooo_month_labels = list(ooo_month_options.keys())
-    # Default to the previous (just-completed) month — e.g. on Aug 1st this
-    # defaults to July — since current/next are only there for override.
-    ooo_sel_label = st.selectbox(
-        "Month to summarize", ooo_month_labels,
-        index=ooo_month_labels.index(ooo_prev_month_dt.strftime("%B %Y")),
-        key="ooo_month_sel",
-    )
-    ooo_target_dt = ooo_month_options[ooo_sel_label]
-
-    ooo_file_ref = st.text_input(
-        "Sell-Out Efficiency workbook Drive link or file ID (optional)",
-        key="ooo_report_file_ref",
-        help="Paste the original Excel workbook's file link to bypass automatic search. "
-             "The file must still be accessible to this app's service account.",
-    ).strip()
-    ooo_account = service_account_email()
-    if ooo_account:
-        st.caption(f"Drive account used by this app: {ooo_account}")
-    # Never offer to apply a preview made for a different file reference.
-    if ("ooo_order" in st.session_state and
-            st.session_state.get("ooo_preview_file_ref", "") != ooo_file_ref):
-        for _key in ("ooo_order", "ooo_bytes", "ooo_file_id", "ooo_file_name"):
-            st.session_state.pop(_key, None)
-
-    if st.button("Preview Monthly OOO Report", key="ooo_preview", type="primary"):
-        # Failed previews must not leave a previous workbook ready to apply.
-        for _key in ("ooo_order", "ooo_bytes", "ooo_file_id", "ooo_file_name"):
-            st.session_state.pop(_key, None)
-        try:
-            svc = get_drive_service()
-            ooo_file_id, ooo_file_name = find_ooo_report_file(svc, ooo_file_ref)
-            if not ooo_file_id:
-                st.error(ooo_file_name)
-            else:
-                ooo_bytes = drive_download(svc, ooo_file_id)
-                ooo_wb = openpyxl.load_workbook(io.BytesIO(ooo_bytes), data_only=True, read_only=True)
-                ooo_months = list_ooo_available_months(ooo_wb)
-                ooo_present_dates = [d for d in
-                                     (_parse_ooo_sheet_date(n) for n in ooo_wb.sheetnames)
-                                     if d is not None]
-                match = next((m for m in ooo_months
-                              if m[0] == ooo_target_dt.year and m[1] == ooo_target_dt.month), None)
-                if not match:
-                    ooo_wb.close()
-                    st.error(f"No dated tabs found for {ooo_target_dt.strftime('%B %Y')} in {ooo_file_name}.")
-                else:
-                    ooo_year, ooo_month, ooo_sheet_names = match
-                    order, totals, days_included, skipped = build_ooo_monthly_totals(
-                        ooo_wb, ooo_year, ooo_month, ooo_sheet_names)
-                    ooo_wb.close()
-                    if not order:
-                        st.error(
-                            "None of that month's tabs matched the expected layout "
-                            "('Property' header in row 7 col C, 'End...OOO' in row 7 col J) — "
-                            "nothing was totaled, so no report was built."
-                        )
-                    else:
-                        with st.spinner("Looking up ADR for each property from its ROB..."):
-                            hotels_for_adr = get_hotels_from_drive()
-                            if not hotels_for_adr:
-                                # A silent [] can also be a cached transient Drive
-                                # failure (5-min TTL) — clear and retry once before
-                                # concluding nothing is shared.
-                                get_hotels_from_drive.clear()
-                                hotels_for_adr = get_hotels_from_drive()
-                            adr_lookup = build_ooo_adr_lookup(svc, order, hotels_for_adr, ooo_year, ooo_month)
-                        st.session_state["ooo_hotels_seen"] = [h[0] for h in hotels_for_adr]
-                        st.session_state["ooo_present_dates"] = ooo_present_dates
-                        st.session_state["ooo_preview_file_ref"] = ooo_file_ref
-                        st.session_state["ooo_file_id"]       = ooo_file_id
-                        st.session_state["ooo_file_name"]     = ooo_file_name
-                        st.session_state["ooo_bytes"]         = ooo_bytes
-                        st.session_state["ooo_year"]          = ooo_year
-                        st.session_state["ooo_month"]         = ooo_month
-                        st.session_state["ooo_order"]         = order
-                        st.session_state["ooo_totals"]        = totals
-                        st.session_state["ooo_days_included"] = days_included
-                        st.session_state["ooo_skipped"]       = skipped
-                        st.session_state["ooo_adr_lookup"]    = adr_lookup
-                        matched = sum(1 for adr, _ in adr_lookup.values() if adr is not None)
-                        st.success(f"Ready to summarize **{ooo_target_dt.strftime('%B %Y')}** "
-                                   f"from **{ooo_file_name}** ({days_included} daily reports found, "
-                                   f"ADR matched for {matched}/{len(order)} properties).")
-        except Exception as e:
-            st.error(f"Preview error: {e}")
-
-    if ("ooo_order" in st.session_state and
-            (st.session_state.get("ooo_year"), st.session_state.get("ooo_month")) !=
-            (ooo_target_dt.year, ooo_target_dt.month)):
-        for _key in ["ooo_file_id", "ooo_file_name", "ooo_bytes", "ooo_year", "ooo_month",
-                     "ooo_order", "ooo_totals", "ooo_days_included", "ooo_skipped",
-                     "ooo_adr_lookup", "ooo_hotels_seen"]:
-            st.session_state.pop(_key, None)
-        st.info("Month changed; preview the selected month before applying.")
-
-    if "ooo_order" in st.session_state:
-        order      = st.session_state["ooo_order"]
-        totals     = st.session_state["ooo_totals"]
-        adr_lookup = st.session_state["ooo_adr_lookup"]
-        hotels_seen = st.session_state.get("ooo_hotels_seen", [])
-        with st.expander(f"Hotel folders this app can see in Drive ({len(hotels_seen)})"):
-            st.write(", ".join(hotels_seen) if hotels_seen else
-                     "None — no hotel folders are shared with this environment's service account.")
-        # Report gaps explicitly; a partial month must not look complete.
-        ooo_present = set(st.session_state.get("ooo_present_dates", []))
-        ooo_expected = {
-            datetime.date(ooo_target_dt.year, ooo_target_dt.month, d)
-            for d in range(1, calendar.monthrange(ooo_target_dt.year, ooo_target_dt.month)[1] + 1)
-        }
-        ooo_missing = sorted(ooo_expected - ooo_present)
-        if ooo_missing:
-            st.warning("Partial month: no daily tabs for " +
-                       ", ".join(d.strftime("%b %d") for d in ooo_missing) +
-                       ". Totals include available daily reports only.")
-        if st.session_state.get("ooo_skipped"):
-            st.caption(f"Skipped tabs that didn't match the expected layout: "
-                       f"{', '.join(st.session_state['ooo_skipped'])}")
-        st.dataframe(
-            [{"Property": p, "Total End. OOO Rooms": totals[p],
-              "ADR": adr_lookup[p][0],
-              "Estimated Revenue Impact": round(adr_lookup[p][0] * totals[p], 2) if adr_lookup[p][0] is not None else None,
-              "ADR note": adr_lookup[p][1] or ""} for p in order],
-            use_container_width=True,
+if _section == SECTION_REVENUE:
+    with tab_ooo:
+        st.caption(
+            "Pulls the Sell-Out Efficiency Report straight from Drive, adds a bright-green "
+            "summary tab — right after the Report tab (2nd tab on the sheet), named e.g. "
+            "'JUL 2026' — totaling each property's End. OOO Rooms across every daily tab in "
+            "the selected month, with an ADR column pulled from that property's own ROB "
+            "(Week 1 of the following month, using the reporting month and year), "
+            "and writes it back to Drive. The file is never re-saved through openpyxl, so the "
+            "macro buttons on every existing tab are left completely untouched."
         )
-        if st.button("Apply to Google Drive", key="ooo_apply", type="primary"):
+
+        today = datetime.date.today()
+        ooo_cur_month_dt  = today.replace(day=1)
+        ooo_prev_month_dt = (ooo_cur_month_dt - datetime.timedelta(days=1)).replace(day=1)
+        ooo_next_month_dt = (ooo_cur_month_dt + datetime.timedelta(days=32)).replace(day=1)
+        ooo_month_options = {
+            ooo_prev_month_dt.strftime("%B %Y"): ooo_prev_month_dt,
+            ooo_cur_month_dt.strftime("%B %Y"):  ooo_cur_month_dt,
+            ooo_next_month_dt.strftime("%B %Y"): ooo_next_month_dt,
+        }
+        ooo_month_labels = list(ooo_month_options.keys())
+        # Default to the previous (just-completed) month — e.g. on Aug 1st this
+        # defaults to July — since current/next are only there for override.
+        ooo_sel_label = st.selectbox(
+            "Month to summarize", ooo_month_labels,
+            index=ooo_month_labels.index(ooo_prev_month_dt.strftime("%B %Y")),
+            key="ooo_month_sel",
+        )
+        ooo_target_dt = ooo_month_options[ooo_sel_label]
+
+        ooo_file_ref = st.text_input(
+            "Sell-Out Efficiency workbook Drive link or file ID (optional)",
+            key="ooo_report_file_ref",
+            help="Paste the original Excel workbook's file link to bypass automatic search. "
+                 "The file must still be accessible to this app's service account.",
+        ).strip()
+        ooo_account = service_account_email()
+        if ooo_account:
+            st.caption(f"Drive account used by this app: {ooo_account}")
+        # Never offer to apply a preview made for a different file reference.
+        if ("ooo_order" in st.session_state and
+                st.session_state.get("ooo_preview_file_ref", "") != ooo_file_ref):
+            for _key in ("ooo_order", "ooo_bytes", "ooo_file_id", "ooo_file_name"):
+                st.session_state.pop(_key, None)
+
+        if st.button("Preview Monthly OOO Report", key="ooo_preview", type="primary"):
+            # Failed previews must not leave a previous workbook ready to apply.
+            for _key in ("ooo_order", "ooo_bytes", "ooo_file_id", "ooo_file_name"):
+                st.session_state.pop(_key, None)
             try:
                 svc = get_drive_service()
-                new_bytes, tab_name, err = inject_ooo_monthly_sheet(
-                    st.session_state["ooo_bytes"], st.session_state["ooo_year"],
-                    st.session_state["ooo_month"], order, totals,
-                    st.session_state["ooo_days_included"], adr_lookup)
-                if err:
-                    st.error(err)
+                ooo_file_id, ooo_file_name = find_ooo_report_file(svc, ooo_file_ref)
+                if not ooo_file_id:
+                    st.error(ooo_file_name)
                 else:
-                    ooo_name = st.session_state["ooo_file_name"].lower()
-                    ooo_mime = ("application/vnd.ms-excel.sheet.macroEnabled.12"
-                                if ".xlsm" in ooo_name else
-                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-                    drive_upload(svc, st.session_state["ooo_file_id"], new_bytes,
-                                 st.session_state["ooo_file_name"],
-                                 media_mimetype=ooo_mime)
-                    st.success(f"Added **{tab_name}** to **{st.session_state['ooo_file_name']}**.")
-                    for key in ["ooo_file_id", "ooo_file_name", "ooo_bytes", "ooo_year", "ooo_month",
-                                "ooo_order", "ooo_totals", "ooo_days_included", "ooo_skipped",
-                                "ooo_adr_lookup", "ooo_hotels_seen"]:
-                        st.session_state.pop(key, None)
+                    ooo_bytes = drive_download(svc, ooo_file_id)
+                    ooo_wb = openpyxl.load_workbook(io.BytesIO(ooo_bytes), data_only=True, read_only=True)
+                    ooo_months = list_ooo_available_months(ooo_wb)
+                    ooo_present_dates = [d for d in
+                                         (_parse_ooo_sheet_date(n) for n in ooo_wb.sheetnames)
+                                         if d is not None]
+                    match = next((m for m in ooo_months
+                                  if m[0] == ooo_target_dt.year and m[1] == ooo_target_dt.month), None)
+                    if not match:
+                        ooo_wb.close()
+                        st.error(f"No dated tabs found for {ooo_target_dt.strftime('%B %Y')} in {ooo_file_name}.")
+                    else:
+                        ooo_year, ooo_month, ooo_sheet_names = match
+                        order, totals, days_included, skipped = build_ooo_monthly_totals(
+                            ooo_wb, ooo_year, ooo_month, ooo_sheet_names)
+                        ooo_wb.close()
+                        if not order:
+                            st.error(
+                                "None of that month's tabs matched the expected layout "
+                                "('Property' header in row 7 col C, 'End...OOO' in row 7 col J) — "
+                                "nothing was totaled, so no report was built."
+                            )
+                        else:
+                            with st.spinner("Looking up ADR for each property from its ROB..."):
+                                hotels_for_adr = get_hotels_from_drive()
+                                if not hotels_for_adr:
+                                    # A silent [] can also be a cached transient Drive
+                                    # failure (5-min TTL) — clear and retry once before
+                                    # concluding nothing is shared.
+                                    get_hotels_from_drive.clear()
+                                    hotels_for_adr = get_hotels_from_drive()
+                                adr_lookup = build_ooo_adr_lookup(svc, order, hotels_for_adr, ooo_year, ooo_month)
+                            st.session_state["ooo_hotels_seen"] = [h[0] for h in hotels_for_adr]
+                            st.session_state["ooo_present_dates"] = ooo_present_dates
+                            st.session_state["ooo_preview_file_ref"] = ooo_file_ref
+                            st.session_state["ooo_file_id"]       = ooo_file_id
+                            st.session_state["ooo_file_name"]     = ooo_file_name
+                            st.session_state["ooo_bytes"]         = ooo_bytes
+                            st.session_state["ooo_year"]          = ooo_year
+                            st.session_state["ooo_month"]         = ooo_month
+                            st.session_state["ooo_order"]         = order
+                            st.session_state["ooo_totals"]        = totals
+                            st.session_state["ooo_days_included"] = days_included
+                            st.session_state["ooo_skipped"]       = skipped
+                            st.session_state["ooo_adr_lookup"]    = adr_lookup
+                            matched = sum(1 for adr, _ in adr_lookup.values() if adr is not None)
+                            st.success(f"Ready to summarize **{ooo_target_dt.strftime('%B %Y')}** "
+                                       f"from **{ooo_file_name}** ({days_included} daily reports found, "
+                                       f"ADR matched for {matched}/{len(order)} properties).")
             except Exception as e:
-                st.error(f"Apply error: {e}")
+                st.error(f"Preview error: {e}")
+
+        if ("ooo_order" in st.session_state and
+                (st.session_state.get("ooo_year"), st.session_state.get("ooo_month")) !=
+                (ooo_target_dt.year, ooo_target_dt.month)):
+            for _key in ["ooo_file_id", "ooo_file_name", "ooo_bytes", "ooo_year", "ooo_month",
+                         "ooo_order", "ooo_totals", "ooo_days_included", "ooo_skipped",
+                         "ooo_adr_lookup", "ooo_hotels_seen"]:
+                st.session_state.pop(_key, None)
+            st.info("Month changed; preview the selected month before applying.")
+
+        if "ooo_order" in st.session_state:
+            order      = st.session_state["ooo_order"]
+            totals     = st.session_state["ooo_totals"]
+            adr_lookup = st.session_state["ooo_adr_lookup"]
+            hotels_seen = st.session_state.get("ooo_hotels_seen", [])
+            with st.expander(f"Hotel folders this app can see in Drive ({len(hotels_seen)})"):
+                st.write(", ".join(hotels_seen) if hotels_seen else
+                         "None — no hotel folders are shared with this environment's service account.")
+            # Report gaps explicitly; a partial month must not look complete.
+            ooo_present = set(st.session_state.get("ooo_present_dates", []))
+            ooo_expected = {
+                datetime.date(ooo_target_dt.year, ooo_target_dt.month, d)
+                for d in range(1, calendar.monthrange(ooo_target_dt.year, ooo_target_dt.month)[1] + 1)
+            }
+            ooo_missing = sorted(ooo_expected - ooo_present)
+            if ooo_missing:
+                st.warning("Partial month: no daily tabs for " +
+                           ", ".join(d.strftime("%b %d") for d in ooo_missing) +
+                           ". Totals include available daily reports only.")
+            if st.session_state.get("ooo_skipped"):
+                st.caption(f"Skipped tabs that didn't match the expected layout: "
+                           f"{', '.join(st.session_state['ooo_skipped'])}")
+            st.dataframe(
+                [{"Property": p, "Total End. OOO Rooms": totals[p],
+                  "ADR": adr_lookup[p][0],
+                  "Estimated Revenue Impact": round(adr_lookup[p][0] * totals[p], 2) if adr_lookup[p][0] is not None else None,
+                  "ADR note": adr_lookup[p][1] or ""} for p in order],
+                use_container_width=True,
+            )
+            if st.button("Apply to Google Drive", key="ooo_apply", type="primary"):
+                try:
+                    svc = get_drive_service()
+                    new_bytes, tab_name, err = inject_ooo_monthly_sheet(
+                        st.session_state["ooo_bytes"], st.session_state["ooo_year"],
+                        st.session_state["ooo_month"], order, totals,
+                        st.session_state["ooo_days_included"], adr_lookup)
+                    if err:
+                        st.error(err)
+                    else:
+                        ooo_name = st.session_state["ooo_file_name"].lower()
+                        ooo_mime = ("application/vnd.ms-excel.sheet.macroEnabled.12"
+                                    if ".xlsm" in ooo_name else
+                                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                        drive_upload(svc, st.session_state["ooo_file_id"], new_bytes,
+                                     st.session_state["ooo_file_name"],
+                                     media_mimetype=ooo_mime)
+                        st.success(f"Added **{tab_name}** to **{st.session_state['ooo_file_name']}**.")
+                        for key in ["ooo_file_id", "ooo_file_name", "ooo_bytes", "ooo_year", "ooo_month",
+                                    "ooo_order", "ooo_totals", "ooo_days_included", "ooo_skipped",
+                                    "ooo_adr_lookup", "ooo_hotels_seen"]:
+                            st.session_state.pop(key, None)
+                except Exception as e:
+                    st.error(f"Apply error: {e}")
 
 
     # ══════════════════════════════════════════════════════════════════════════════
     # P&L Spreadsheet
     # ══════════════════════════════════════════════════════════════════════════════
 
-with tab_pl:
-    st.divider()
-    st.header("P&L Spreadsheet")
-    st.caption(
-        "Upload one Operating Statement (.xls) per hotel per year. The hotel name "
-        "and year are read out of each report header, so filenames do not matter. "
-        "Ten files for one hotel gives you ten years."
-    )
+if _section == SECTION_FINANCIAL:
+    with tab_pl:
+        st.divider()
+        st.header("P&L Spreadsheet")
+        st.caption(
+            "Upload one Operating Statement (.xls) per hotel per year. The hotel name "
+            "and year are read out of each report header, so filenames do not matter. "
+            "Ten files for one hotel gives you ten years."
+        )
 
-    import hotel_pl_tool as PL
-    st.caption("Builder version: **{}**".format(getattr(PL, "__version__", "unknown")))
+        import hotel_pl_tool as PL
+        st.caption("Builder version: **{}**".format(getattr(PL, "__version__", "unknown")))
 
-    pl_files = st.file_uploader(
-        "Operating statements (.xls)", type=["xls"],
-        accept_multiple_files=True, key="pl_uploads",
-    )
+        pl_files = st.file_uploader(
+            "Operating statements (.xls)", type=["xls"],
+            accept_multiple_files=True, key="pl_uploads",
+        )
 
-    if not pl_files:
-        st.info("Drop your operating statements above to get started.")
-    else:
-        pl_parsed, pl_problems, pl_rows, pl_asof = {}, [], [], {}
-        for f in pl_files:
-            try:
-                h, y, lines, asof = PL.parse_statement(data=f.getvalue(), name=f.name)
-                used = "yes"
-                prev = pl_asof.get((h, y))
-                if prev is not None and prev >= asof:
-                    used = "no - older as-of than another file for this year"
-                else:
-                    if prev is not None:
-                        used = "yes - replaced an earlier as-of for this year"
-                    pl_parsed.setdefault(h, {})[y] = lines
-                    pl_asof[(h, y)] = asof
-                pl_rows.append({"File": f.name, "Hotel": h, "Year": y,
-                                "As of": "{}/{}".format(asof[0], asof[1]),
-                                "Lines read": len(lines), "Used": used})
-            except Exception as exc:
-                pl_problems.append("{}: {}".format(f.name, exc))
-                pl_rows.append({"File": f.name, "Hotel": "COULD NOT READ",
-                                "Year": None, "As of": "", "Lines read": 0,
-                                "Used": "no"})
-
-        # always show what every file resolved to - this is where surprises show up
-        with st.expander("Files read  ({} uploaded, {} hotel(s) found)".format(
-                len(pl_files), len(pl_parsed)), expanded=len(pl_parsed) != 1):
-            st.dataframe(pd.DataFrame(pl_rows), use_container_width=True, hide_index=True)
-            if len(pl_parsed) > 1:
-                st.warning(
-                    "More than one hotel name was found, so the years are split "
-                    "between them. If these are all the same property, the report "
-                    "headers differ - check the Hotel column above."
-                )
-
-        for msg in pl_problems:
-            st.warning("Skipped - " + msg)
-
-        if not pl_parsed:
-            st.error("No statements could be read.")
+        if not pl_files:
+            st.info("Drop your operating statements above to get started.")
         else:
-            hotel_pick = st.selectbox("Hotel", sorted(pl_parsed), key="pl_hotel")
-            per_year = pl_parsed[hotel_pick]
-            years = sorted(per_year)
-            years = years[-PL.MAX_YEARS:]
-            per_year = {y: per_year[y] for y in years}
-            st.success("**{}** - {} year(s): {}".format(
-                hotel_pick, len(years), ", ".join(str(y) for y in years)))
-            if len(years) == 1:
-                st.info(
-                    "Each operating statement covers **one year**, so one file gives "
-                    "one column. To get 10 years, upload 10 statements for this hotel "
-                    "- one per year end. Check the 'Files read' table above to confirm "
-                    "every file was picked up and resolved to the year you expect."
-                )
-
-            WANT = ["Total Revenue", "Room", "Food & Beverage", "Miscellaneous",
-                    "Rental Income", "Operating Profit or Loss",
-                    "Net Income or Loss", "A.D.R.", "Occupancy", "REV PAR"]
-            recs = []
-            for yr in years:
-                row = {"Year": yr}
-                for ln in per_year[yr]:
-                    if ln.page == "Summary" and ln.label in WANT and ln.label not in row:
-                        row[ln.label] = ln.act
-                        row[ln.label + " (Budget)"] = ln.bud
-                recs.append(row)
-            pl_df = pd.DataFrame(recs).set_index("Year")
-
-            latest = years[-1]
-            mcols = st.columns(4)
-
-            def _pl_metric(col, label, field, money=True):
-                if field not in pl_df.columns:
-                    return
-                act = pl_df.loc[latest, field]
-                bkey = field + " (Budget)"
-                bud = pl_df.loc[latest, bkey] if bkey in pl_df.columns else None
-                delta = None
-                if bud not in (None, 0):
-                    delta = "{:+.1%} vs budget".format((act - bud) / bud)
-                shown = "${:,.0f}".format(act) if money else "{:,.2f}".format(act)
-                col.metric(label, shown, delta)
-
-            _pl_metric(mcols[0], "Total Revenue {}".format(latest), "Total Revenue")
-            _pl_metric(mcols[1], "Operating Profit {}".format(latest),
-                       "Operating Profit or Loss")
-            _pl_metric(mcols[2], "Net Income {}".format(latest), "Net Income or Loss")
-            _pl_metric(mcols[3], "ADR {}".format(latest), "A.D.R.", money=False)
-
-            with st.expander("Show the underlying numbers"):
-                st.dataframe(pl_df.style.format("{:,.2f}"), use_container_width=True)
-
-            st.divider()
-            if st.button("Build P&L Workbook", key="pl_build", type="primary"):
+            pl_parsed, pl_problems, pl_rows, pl_asof = {}, [], [], {}
+            for f in pl_files:
                 try:
-                    buf = io.BytesIO()
-                    PL.build_workbook(hotel_pick, per_year, buf, {})
-                    safe_name = re.sub(r"[^A-Za-z0-9 -]", "", hotel_pick).strip() or "Hotel"
-                    st.download_button(
-                        "Download P&L Workbook",
-                        data=buf.getvalue(),
-                        file_name=safe_name + " - P&L.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        key="pl_dl",
-                    )
-                    st.success("Built. Tabs: Summary, Rooms, Food, Beverage, "
-                               "Miscellaneous, Fixed Expenses.")
+                    h, y, lines, asof = PL.parse_statement(data=f.getvalue(), name=f.name)
+                    used = "yes"
+                    prev = pl_asof.get((h, y))
+                    if prev is not None and prev >= asof:
+                        used = "no - older as-of than another file for this year"
+                    else:
+                        if prev is not None:
+                            used = "yes - replaced an earlier as-of for this year"
+                        pl_parsed.setdefault(h, {})[y] = lines
+                        pl_asof[(h, y)] = asof
+                    pl_rows.append({"File": f.name, "Hotel": h, "Year": y,
+                                    "As of": "{}/{}".format(asof[0], asof[1]),
+                                    "Lines read": len(lines), "Used": used})
                 except Exception as exc:
-                    st.error("Build error: {}".format(exc))
+                    pl_problems.append("{}: {}".format(f.name, exc))
+                    pl_rows.append({"File": f.name, "Hotel": "COULD NOT READ",
+                                    "Year": None, "As of": "", "Lines read": 0,
+                                    "Used": "no"})
+
+            # always show what every file resolved to - this is where surprises show up
+            with st.expander("Files read  ({} uploaded, {} hotel(s) found)".format(
+                    len(pl_files), len(pl_parsed)), expanded=len(pl_parsed) != 1):
+                st.dataframe(pd.DataFrame(pl_rows), use_container_width=True, hide_index=True)
+                if len(pl_parsed) > 1:
+                    st.warning(
+                        "More than one hotel name was found, so the years are split "
+                        "between them. If these are all the same property, the report "
+                        "headers differ - check the Hotel column above."
+                    )
+
+            for msg in pl_problems:
+                st.warning("Skipped - " + msg)
+
+            if not pl_parsed:
+                st.error("No statements could be read.")
+            else:
+                hotel_pick = st.selectbox("Hotel", sorted(pl_parsed), key="pl_hotel")
+                per_year = pl_parsed[hotel_pick]
+                years = sorted(per_year)
+                years = years[-PL.MAX_YEARS:]
+                per_year = {y: per_year[y] for y in years}
+                st.success("**{}** - {} year(s): {}".format(
+                    hotel_pick, len(years), ", ".join(str(y) for y in years)))
+                if len(years) == 1:
+                    st.info(
+                        "Each operating statement covers **one year**, so one file gives "
+                        "one column. To get 10 years, upload 10 statements for this hotel "
+                        "- one per year end. Check the 'Files read' table above to confirm "
+                        "every file was picked up and resolved to the year you expect."
+                    )
+
+                WANT = ["Total Revenue", "Room", "Food & Beverage", "Miscellaneous",
+                        "Rental Income", "Operating Profit or Loss",
+                        "Net Income or Loss", "A.D.R.", "Occupancy", "REV PAR"]
+                recs = []
+                for yr in years:
+                    row = {"Year": yr}
+                    for ln in per_year[yr]:
+                        if ln.page == "Summary" and ln.label in WANT and ln.label not in row:
+                            row[ln.label] = ln.act
+                            row[ln.label + " (Budget)"] = ln.bud
+                    recs.append(row)
+                pl_df = pd.DataFrame(recs).set_index("Year")
+
+                latest = years[-1]
+                mcols = st.columns(4)
+
+                def _pl_metric(col, label, field, money=True):
+                    if field not in pl_df.columns:
+                        return
+                    act = pl_df.loc[latest, field]
+                    bkey = field + " (Budget)"
+                    bud = pl_df.loc[latest, bkey] if bkey in pl_df.columns else None
+                    delta = None
+                    if bud not in (None, 0):
+                        delta = "{:+.1%} vs budget".format((act - bud) / bud)
+                    shown = "${:,.0f}".format(act) if money else "{:,.2f}".format(act)
+                    col.metric(label, shown, delta)
+
+                _pl_metric(mcols[0], "Total Revenue {}".format(latest), "Total Revenue")
+                _pl_metric(mcols[1], "Operating Profit {}".format(latest),
+                           "Operating Profit or Loss")
+                _pl_metric(mcols[2], "Net Income {}".format(latest), "Net Income or Loss")
+                _pl_metric(mcols[3], "ADR {}".format(latest), "A.D.R.", money=False)
+
+                with st.expander("Show the underlying numbers"):
+                    st.dataframe(pl_df.style.format("{:,.2f}"), use_container_width=True)
+
+                st.divider()
+                if st.button("Build P&L Workbook", key="pl_build", type="primary"):
+                    try:
+                        buf = io.BytesIO()
+                        PL.build_workbook(hotel_pick, per_year, buf, {})
+                        safe_name = re.sub(r"[^A-Za-z0-9 -]", "", hotel_pick).strip() or "Hotel"
+                        st.download_button(
+                            "Download P&L Workbook",
+                            data=buf.getvalue(),
+                            file_name=safe_name + " - P&L.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            key="pl_dl",
+                        )
+                        st.success("Built. Tabs: Summary, Rooms, Food, Beverage, "
+                                   "Miscellaneous, Fixed Expenses.")
+                    except Exception as exc:
+                        st.error("Build error: {}".format(exc))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 1-Year Projection
 # ══════════════════════════════════════════════════════════════════════════════
-with tab_projection:
-    st.divider()
-    # Streamlit runs every tab body on every interaction, so importing the
-    # projector here would pull altair and XlsxWriter — about 55 MB — into
-    # memory on each page view, whether or not anyone opens this tab. This app
-    # already runs close to the limit on Streamlit Cloud, so the import waits
-    # behind a click and only happens for someone actually using the tool.
-    if not st.session_state.get("projector_open"):
-        st.header("1-Year Projection")
-        st.caption(
-            "Day-by-day rooms and ADR budget for the year ahead, built from a "
-            "segmentation pivot export."
-        )
-        if st.button("Open the Budget Projector", key="projector_open_btn",
-                     type="primary"):
-            st.session_state["projector_open"] = True
-            st.rerun()
-    else:
-        try:
-            from projector import ui as projector_ui
-            projector_ui.render()
-        except Exception as exc:
-            st.error(f"1-Year Projection failed to load: {exc}")
+if _section == SECTION_FINANCIAL:
+    with tab_projection:
+        st.divider()
+        # Streamlit runs every tab body on every interaction, so importing the
+        # projector here would pull altair and XlsxWriter — about 55 MB — into
+        # memory on each page view, whether or not anyone opens this tab. This app
+        # already runs close to the limit on Streamlit Cloud, so the import waits
+        # behind a click and only happens for someone actually using the tool.
+        if not st.session_state.get("projector_open"):
+            st.header("1-Year Projection")
             st.caption(
-                "It needs altair, numpy and XlsxWriter — check they installed "
-                "with the rest of requirements.txt."
+                "Day-by-day rooms and ADR budget for the year ahead, built from a "
+                "segmentation pivot export."
             )
+            if st.button("Open the Budget Projector", key="projector_open_btn",
+                         type="primary"):
+                st.session_state["projector_open"] = True
+                st.rerun()
+        else:
+            try:
+                from projector import ui as projector_ui
+                projector_ui.render()
+            except Exception as exc:
+                st.error(f"1-Year Projection failed to load: {exc}")
+                st.caption(
+                    "It needs altair, numpy and XlsxWriter — check they installed "
+                    "with the rest of requirements.txt."
+                )
 
 
-# Everything the inactive section drew went into this placeholder; clear it so
-# only the open section reaches the page. Must stay the last statement in the
-# file — anything added after it would render into the void.
-_offstage.empty()
