@@ -10362,7 +10362,7 @@ def _hilton_initialize_january_rob(destination,previous,previous_formulas,target
                        previous_week=completed_week,strict_chronological=True)
     if 'wk one' not in mapping:raise ValueError('No unused January historical snapshot follows the December comparison.')
     if require_weekly_continuity:
-        _snt_check_weekly_history(previous, completed_week, mapping)
+        _snt_check_weekly_history(previous, completed_week, mapping, historical_sources)
     for name in ROB_SHEETS:
         if name not in destination.sheetnames:continue
         dst=destination[name];blocks=rob_month_blocks(dst);dst['E4']=None
@@ -10536,18 +10536,29 @@ def _snt_january_history_sources(service, hotel_id, hotel_name, target_month):
     return sources
 
 
-def _snt_check_weekly_history(previous, completed_week, mapping):
-    """Do not silently jump over an absent weekly historical snapshot."""
+def _snt_check_weekly_history(previous, completed_week, mapping, source_workbooks=None):
+    """Use saved snapshots in order; an irregular reporting interval is valid.
+
+    Check the available source pool for an actually skipped snapshot instead
+    of requiring exactly one report every seven calendar days.
+    """
     if 'wk one' not in mapping:
         raise ValueError('No unused January historical snapshot follows the December comparison.')
     anchor = _rob_valid_date(previous[completed_week]['D4'].value)
-    for name, snapshot in mapping.items():
-        if anchor is not None and (snapshot['date'] - anchor).days > 7:
-            raise ValueError(
-                f'Historical weekly gap before {name}: {anchor:%m/%d/%Y} to '
-                f'{snapshot["date"]:%m/%d/%Y}. Verify the normal January '
-                'historical ROB and its missing weekly dates; no snapshots were invented.')
-        anchor = snapshot['date']
+    available = sorted({snapshot['date'] for snapshot in
+                        _rob_collect_stly_snapshots(source_workbooks or [])})
+    for name in ROB_SHEETS:
+        if name not in mapping:
+            continue
+        date = mapping[name]['date']
+        if anchor is not None:
+            if date <= anchor:
+                raise ValueError(f'Historical snapshot for {name} is not after the previously consumed snapshot.')
+            skipped = [day for day in available if anchor < day < date]
+            if skipped:
+                raise ValueError(f'Historical snapshot skipped before {name}: '
+                                 f'{skipped[0]:%m/%d/%Y}. Use the next available saved snapshot.')
+        anchor = date
 
 
 def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: datetime.date, progress_callback=None, hilton_mode=False, snt_mode=False, normal_historical_upload=None, allow_missing_snt_sources=None):
@@ -10755,7 +10766,7 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
                 _opening_map, _ = _rob_build_date_first_stly_map(
                     _opening_wb, _opening_wb, target_month, _snt_january_sources,
                     previous_week=_opening_week, strict_chronological=True)
-                _snt_check_weekly_history(_opening_wb, _opening_week, _opening_map)
+                _snt_check_weekly_history(_opening_wb, _opening_week, _opening_map, _snt_january_sources)
             except Exception as _exc:
                 _preflight_problems.append(str(_exc))
         if _preflight_problems:
