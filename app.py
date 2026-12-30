@@ -10507,9 +10507,17 @@ def _snt_initialize_blank_setup(destination, previous, previous_formulas, target
 def _snt_january_history_sources(service, hotel_id, hotel_name, target_month):
     """Separate normal-year snapshots from the December opening-OTB source."""
     sources = []
-    for offset in (0, 1, 2):
+    # The next unused snapshot can still be in December (e.g. Dec 29).
+    for offset in (-1, 0, 1, 2):
         month = _month_offset(target_month.replace(year=target_month.year - 1), offset)
-        result, error = _resolve_snt_normal_rob(service, hotel_id, hotel_name, month)
+        if offset == -1:
+            # December's snapshot must track the same revenue year as the
+            # following January source, not December's normal closing year.
+            result, error = _resolve_next_year_rob_workbook_session_cached(
+                service, hotel_id, hotel_name, report_month=month,
+                tracked_year=target_month.year - 1)
+        else:
+            result, error = _resolve_snt_normal_rob(service, hotel_id, hotel_name, month)
         if not result:
             if offset == 0:
                 raise ValueError(f'January historical ROB unavailable: {error}')
@@ -10521,7 +10529,7 @@ def _snt_january_history_sources(service, hotel_id, hotel_name, target_month):
         formulas.save(buffer)
         formulas = openpyxl.load_workbook(io.BytesIO(buffer.getvalue()), data_only=False)
         _rob_restore_cached_history_dates(formulas, cached)
-        ok, reason = _snt_validate_historical_rob(formulas, month)
+        ok, reason = _snt_validate_historical_rob(formulas, month, tracked_year=target_month.year - 1)
         if not ok:
             raise ValueError(f'{result[1]}: {reason}')
         sources.append((result[1], formulas))
