@@ -10351,6 +10351,30 @@ def _hilton_january_historical_sources(service,hotel_name,target_month,uploaded=
     return sources
 
 
+def _rob_resolved_year_heading(ws, col, _seen=None):
+    """Resolve numeric ROB year headings and simple row-3 year links."""
+    seen=set(_seen or ())
+    key=(ws.title,col)
+    if key in seen or len(seen)>24:
+        return None
+    seen.add(key)
+    raw=ws.cell(3,col).value
+    if isinstance(raw,bool) or is_datelike(raw):return None
+    if not is_formula(raw):
+        try:
+            number=float(raw)
+            return int(number) if number.is_integer() and 2000<=number<=2100 else None
+        except (TypeError,ValueError):return None
+    match=re.fullmatch(r"=\+?(?:(?:'([^']+)'|([^'!]+))!)?\$?([A-Z]+)\$?3\s*([+-]\s*\d+)?",str(raw).strip(),re.I)
+    if not match:return None
+    name=match[1] or match[2] or ws.title
+    if name not in ws.parent.sheetnames:return None
+    value=_rob_resolved_year_heading(ws.parent[name],column_index_from_string(match[3]),seen)
+    if value is None:return None
+    value+=int(re.sub(r'\s+','',match[4] or '0'))
+    return value if 2000<=value<=2100 else None
+
+
 def _hilton_initialize_january_rob(destination,previous,previous_formulas,target_month,completed_week,historical_sources, preserve_master_budget=False, require_weekly_continuity=False):
     """Start the new reporting year from its December next-year track, never December actuals."""
     if target_month.month!=1:raise ValueError('January rollover requires a January target.')
@@ -10386,9 +10410,12 @@ def _hilton_initialize_january_rob(destination,previous,previous_formulas,target
         if name not in mapping:continue
         historical=mapping[name]['worksheet'];historical_blocks=rob_month_blocks(historical)
         for source_col,dest_col in ((3,2),(4,3),(5,4)):
-            try:year=int(float(historical.cell(3,source_col).value))
-            except (TypeError,ValueError):year=None
-            if year!=target_month.year-(5-dest_col):raise ValueError(f'{name}: historical year headings do not match the destination.')
+            year=_rob_resolved_year_heading(historical,source_col)
+            expected=target_month.year-(5-dest_col)
+            if year!=expected:
+                raise ValueError(f'{name}: historical {historical.title} '
+                                 f'{get_column_letter(source_col)}3 resolves to {year!r}; '
+                                 f'expected {expected} for destination {get_column_letter(dest_col)}3.')
             _rob_set_value(dst,4,dest_col,_rob_valid_date(historical.cell(4,source_col).value),number_format='mm/dd/yyyy')
         for mi,labels in blocks.items():
             for metric in _ROB_BASE_METRIC_LABELS:
@@ -10532,6 +10559,15 @@ def _snt_january_history_sources(service, hotel_id, hotel_name, target_month):
         ok, reason = _snt_validate_historical_rob(formulas, month, tracked_year=target_month.year - 1)
         if not ok:
             raise ValueError(f'{result[1]}: {reason}')
+        for sheet in formulas:
+            for labels in rob_month_blocks(sheet).values():
+                for metric in _ROB_BASE_METRIC_LABELS:
+                    row=labels.get(metric)
+                    if not row:continue
+                    for col in (3,4,5,7):
+                        if not is_formula(sheet.cell(row,col).value):continue
+                        value=_hilton_permanent_history_value(formulas,cached,sheet.title,row,col)
+                        if value is not None:sheet.cell(row,col).value=value
         sources.append((result[1], formulas))
     return sources
 
