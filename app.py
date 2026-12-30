@@ -2309,13 +2309,14 @@ def apply_portfolio_plans(svc, jobs, undo_key):
                 # cells but leaving the tab green would leave the week looking
                 # complete and get it skipped on the next run.
                 "tab_rgb":   getattr(prev_tab, "rgb", None) if prev_tab is not None else None,
-                "cells":     {(job["sheet"], c["row"], c["col"]):
-                              ws.cell(c["row"], c["col"]).value for c in writes},
+                "cells":     {(c.get("sheet",job["sheet"]), c["row"], c["col"]):
+                              wb[c.get("sheet",job["sheet"])].cell(c["row"], c["col"]).value for c in writes},
             }
             for c in writes:
-                ws.cell(c["row"], c["col"]).value = c["new_value"]
+                change_ws = wb[c.get("sheet",job["sheet"])]
+                change_ws.cell(c["row"], c["col"]).value = c["new_value"]
                 if isinstance(c["new_value"], (datetime.date, datetime.datetime)):
-                    ws.cell(c["row"], c["col"]).number_format = "m/d/yyyy"
+                    change_ws.cell(c["row"], c["col"]).number_format = "m/d/yyyy"
             color_tab_done(wb, job["sheet"])
             strip_tables(wb)
             out = io.BytesIO()
@@ -2342,7 +2343,7 @@ def undo_portfolio_plans(svc, undo_key):
                                         keep_vba=info.get("keep_vba", False))
             ws = wb[info["sheet"]]
             for (_sheet, row, col), original in info["cells"].items():
-                ws.cell(row, col).value = original
+                wb[_sheet].cell(row, col).value = original
             rgb = info.get("tab_rgb")
             if rgb:
                 from openpyxl.styles.colors import Color
@@ -8202,20 +8203,22 @@ def _rob_copy_matched_week_stly_gnpu(src_ws, dst_ws, start_month_idx=0):
     return count
 
 
-def _rob_copy_week_one_stly_perm_npu(src_ws, dst_ws):
-    """Copy mapped historical G into Week 1 H for permanent NPU inputs.
+def _rob_copy_week_one_stly_perm_npu(src_ws, dst_ws, start_month_idx=0):
+    """Copy mapped historical G into H for permanent NPU inputs on any week.
 
     Match by month and row label because Week 1 and later Hilton tabs have
     different permanent-room layouts. Keep the master-owned ADR formulas,
-    live G inputs and later week tabs intact. Blank history clears stale H;
+    live G inputs intact. Blank history clears stale H;
     a real zero is retained.
     """
-    if src_ws is None or dst_ws is None or dst_ws.title != 'wk one':
+    if src_ws is None or dst_ws is None:
         return 0
     source_blocks = rob_month_blocks(src_ws)
     dest_blocks = rob_month_blocks(dst_ws)
     count = 0
     for month_idx, labels in dest_blocks.items():
+        if month_idx < start_month_idx:
+            continue
         for label in ('perm rms sold', 'perm rm rev'):
             sr = source_blocks.get(month_idx, {}).get(label)
             dr = labels.get(label)
@@ -8225,7 +8228,10 @@ def _rob_copy_week_one_stly_perm_npu(src_ws, dst_ws):
             if value is None or value == '' or is_datelike(value):
                 value = None
             else:
-                value = _rob_formula_for_destination(value, src_ws, sr, 7, dst_ws, dr, 8)
+                resolved = _hilton_permanent_history_value(src_ws.parent, None, src_ws.title, sr, 7)
+                if is_formula(value) and resolved is None:
+                    raise ValueError(f'Permanent NPU history could not be resolved: {src_ws.title} G{sr}. Recalculate and save the historical ROB before retrying.')
+                value = resolved if resolved is not None else value
             if _rob_set_value(dst_ws, dr, 8, value) and value is not None:
                 count += 1
     return count
@@ -9607,7 +9613,7 @@ def _hilton_normal_year_month_setup_from_close(
         # Current-year group-on-hold values may be carried forward as
         # opening OTB; historical group-on-hold remains whatever was known
         # at the previous reporting date, never fabricated.
-        for label in _ROB_SECONDARY_METRIC_LABELS:
+        for label in (*_ROB_SECONDARY_METRIC_LABELS, 'perm rms sold', 'perm rm rev'):
             sr, dr = src_labels.get(label), dst_labels.get(label)
             if sr and dr:
                 val = src.cell(sr, 7).value
@@ -9660,7 +9666,7 @@ def _hilton_normal_year_month_setup_from_close(
                     # template data into current-year OTB.
                     for col in (2, 3, 4, 5):
                         _rob_set_value(ws, dr, col, None)
-            for label in _ROB_SECONDARY_METRIC_LABELS:
+            for label in (*_ROB_SECONDARY_METRIC_LABELS, 'perm rms sold', 'perm rm rev'):
                 dr, sr = dest_labels.get(label), wk1_labels.get(label)
                 if dr:
                     if month_idx < target_month.month - 1 and sr:
@@ -9957,6 +9963,7 @@ def _hilton_normal_group_history_from_prior_year(destination, historical, target
     inputs use the mapped snapshot in WK1 as well as later reporting weeks.
     Current-year E/G start blank; closed-month E inputs link to WK1.
     """
+    secondary_metrics = (*_ROB_SECONDARY_METRIC_LABELS, 'perm rms sold', 'perm rm rev')
     target_idx = target_month.month - 1
     first = destination['wk one']
     first_blocks = rob_month_blocks(first)
@@ -9979,7 +9986,7 @@ def _hilton_normal_group_history_from_prior_year(destination, historical, target
             if name == 'wk one':
                 # Closed STLY GNPU is not an opening current-month comparison.
                 if month_idx < target_idx:
-                    for label in _ROB_SECONDARY_METRIC_LABELS:
+                    for label in secondary_metrics:
                         row = labels.get(label)
                         if row:
                             cell = dst.cell(row, 8)
@@ -9988,7 +9995,7 @@ def _hilton_normal_group_history_from_prior_year(destination, historical, target
                                 cell.alignment = copy(dst.cell(row, 7).alignment)
                             _rob_set_value(dst, row, 8, None)
                 if month_idx >= target_idx - 1:
-                    for label in _ROB_SECONDARY_METRIC_LABELS:
+                    for label in secondary_metrics:
                         row = labels.get(label)
                         if row:
                             for col in (5, 7):
@@ -9996,14 +10003,14 @@ def _hilton_normal_group_history_from_prior_year(destination, historical, target
                 if month_idx == target_idx - 1:
                     selected = historical_first
                     selected_labels = rob_month_blocks(selected).get(month_idx, {})
-                    metrics = _ROB_SECONDARY_METRIC_LABELS
+                    metrics = secondary_metrics
                 elif month_idx >= target_idx and week_map is not None:
                     selected, selected_labels = src, source_blocks.get(month_idx, {})
-                    metrics = (*_ROB_SECONDARY_METRIC_LABELS, 'adr')
+                    metrics = (*secondary_metrics, 'adr')
                 else:
                     continue
             elif month_idx < target_idx:
-                for label in ('revenue', 'room nights'):
+                for label in _ROB_BASE_METRIC_LABELS:
                     row = labels.get(label)
                     first_row = first_blocks.get(month_idx, {}).get(label)
                     if row and first_row:
@@ -10011,7 +10018,7 @@ def _hilton_normal_group_history_from_prior_year(destination, historical, target
                 continue
             else:
                 selected, selected_labels = src, source_blocks.get(month_idx, {})
-                metrics = (*_ROB_SECONDARY_METRIC_LABELS, 'adr')
+                metrics = (*secondary_metrics, 'adr')
             for label in metrics:
                 sr, dr = selected_labels.get(label), labels.get(label)
                 if not sr or not dr:
@@ -10020,6 +10027,10 @@ def _hilton_normal_group_history_from_prior_year(destination, historical, target
                     if int(float(historical_first.cell(3, sc).value)) != int(float(first.cell(3, dc).value)):
                         raise ValueError(f'{name}: historical group year mismatch')
                     value = selected.cell(sr, sc).value
+                    if label in ('perm rms sold', 'perm rm rev'):
+                        resolved = _hilton_permanent_history_value(selected.parent, None, selected.title, sr, sc)
+                        if resolved is not None:
+                            value = resolved
                     if label == 'adr':
                         totals = [selected_labels.get(metric) for metric in ('revenue', 'room nights')]
                         if any(row is None or selected.cell(row, sc).value is None for row in totals):
@@ -10034,7 +10045,7 @@ def _hilton_normal_group_history_from_prior_year(destination, historical, target
                         dst.cell(adr_row, col).alignment = copy(dst.cell(adr_row, 5).alignment)
             elif asof.day != calendar.monthrange(asof.year, asof.month)[1]:
                 # Match the existing numeric alignment of the closed blocks.
-                for label in (*_ROB_SECONDARY_METRIC_LABELS, 'revenue', 'room nights', 'adr'):
+                for label in (*secondary_metrics, 'revenue', 'room nights', 'adr'):
                     row = labels.get(label)
                     if row:
                         for col in (2, 3, 4):
@@ -10070,7 +10081,7 @@ def _hilton_normal_group_history_from_prior_year(destination, historical, target
             destination[name].column_dimensions['A'].width = 12.63
     # Only GNPU fonts are repaired; I/J always retain the master styles.
     for labels in first_blocks.values():
-        for label in _ROB_SECONDARY_METRIC_LABELS:
+        for label in secondary_metrics:
             row = labels.get(label)
             if row and first.cell(row, 8).value is not None and first.cell(row, 8).font.sz is None:
                 font = copy(first.cell(row, 8).font)
@@ -10079,7 +10090,7 @@ def _hilton_normal_group_history_from_prior_year(destination, historical, target
                 alignment = copy(first.cell(row, 8).alignment)
                 alignment.horizontal = 'right'
                 first.cell(row, 8).alignment = alignment
-    return 'Normal-year historical groups, closed-month links and date chains reconciled.'
+    return 'Normal-year historical groups and permanent rooms, closed-month links and date chains reconciled.'
 
 
 def _rob_tracking_year(wb):
@@ -10387,7 +10398,7 @@ def _hilton_initialize_january_rob(destination,previous,previous_formulas,target
                     value=historical.cell(source_row,source_col).value
                     _rob_set_value(dst,row,dest_col,_rob_formula_for_destination(value,historical,source_row,source_col,dst,row,dest_col))
         _rob_copy_matched_week_stly_gnpu(historical,dst)
-        if name=='wk one':_rob_copy_week_one_stly_perm_npu(historical,dst)
+        _rob_copy_week_one_stly_perm_npu(historical,dst)
     # Budget values, formulas, blanks and styles come from the 2027-track
     # December workbook; no 2026-track budget cells are consulted.
     if not preserve_master_budget:
@@ -11091,6 +11102,7 @@ def setup_new_rob_month(service, hotel_id: str, hotel_name: str, target_month: d
                     _historical_ws, new_wb[_sheet],
                     start_month_idx=target_month.month - 1,
                 )
+                _gnpu_count += _rob_copy_week_one_stly_perm_npu(_historical_ws, new_wb[_sheet], start_month_idx=target_month.month - 1)
             try:
                 warnings.append(_hilton_normal_group_history_from_prior_year(
                     new_wb, _normal_ly_wb, target_month, week_map=_normal_week_map))
@@ -28205,7 +28217,7 @@ def render_hilton_update(hotels):
                 if st.session_state.get('weekly_hil_preview_detail') not in details:st.session_state.pop('weekly_hil_preview_detail',None)
                 selected=st.selectbox('Report',list(details),key='weekly_hil_preview_detail')
                 card,job=details[selected];st.caption(job['file_name']+job.get('note',''))
-                st.dataframe([{'Change':c['label'],'Row':c['row'],'Column':c['col'],'Value':str(c['new_value']) if c['new_value'] is not None else '',
+                st.dataframe([{'Week':c.get('sheet',job['sheet']),'Change':c['label'],'Row':c['row'],'Column':c['col'],'Value':str(c['new_value']) if c['new_value'] is not None else '',
                                'Status':'Skipped: '+str(c['skip_reason']) if c.get('skip_reason') else 'Will update'} for c in job['changes']],use_container_width=True,hide_index=True)
     recovery=[card for card in cards if card.get('undo_available')]
     if recovery:
@@ -28648,6 +28660,189 @@ def _render_snt_weekly_property(hotel_name,hotel_id,allowed_wbs,preview_mode=Fal
             'undo':lambda:undo_all_changes(get_drive_service()),'undo_available':bool(st.session_state.get(ui_key+'undo_snapshot'))}
 
 
+def _hilton_permanent_history_value(formulas, cached, sheet_name, row, col, _seen=None):
+    """Read a real historical input; never relocate a source workbook's link."""
+    if row is None or sheet_name not in formulas.sheetnames:
+        return None
+    seen=set(_seen or ())
+    key=(sheet_name,row,col)
+    if key in seen or len(seen)>=32:
+        return None
+    seen.add(key)
+    if cached is not None and sheet_name in cached.sheetnames:
+        value=cached[sheet_name].cell(row,col).value
+        if isinstance(value,(int,float)) and not isinstance(value,bool):
+            return value
+    value=formulas[sheet_name].cell(row,col).value
+    number=_numeric_formula_value(value)
+    if number is not None:
+        return number
+    match=re.fullmatch(r"=\+?(?:(?:'([^']+)'|([^'!]+))!)?\$?([A-Z]+)\$?(\d+)",str(value or '').strip(),re.I)
+    if match:
+        return _hilton_permanent_history_value(formulas,cached,match[1] or match[2] or sheet_name,
+                                               int(match[4]),column_index_from_string(match[3]),seen)
+    return None
+
+
+def _hilton_permanent_history_changes(destination, source_pairs, report_month, previous_pair=None):
+    """Repair B:D/H from confirmed years and exact snapshot dates, all week tabs.
+
+    source_pairs are (label, formula_workbook, cached_workbook). Closed normal
+    months retain prior-month finals; active months use their existing D4
+    mapping. No nearest-date guesses, current E/G, ADR formulas or budgets.
+    """
+    tracked=_rob_tracking_year(destination)
+    if tracked is None:
+        raise ValueError('Permanent history: the destination tracked year is missing.')
+    blocks={name:rob_month_blocks(destination[name]) for name in ROB_SHEETS if name in destination.sheetnames}
+    source_blocks={};changes=[];missing=[]
+    def rows(wb,name):
+        key=(id(wb),name)
+        if key not in source_blocks:source_blocks[key]=rob_month_blocks(wb[name])
+        return source_blocks[key]
+    def year(wb,name,col):
+        value=_hilton_permanent_history_value(wb,None,name,3,col)
+        return int(value) if value is not None else None
+    def date(wb,cached,name,col):
+        value=_rob_valid_date(wb[name].cell(4,col).value)
+        if value is None and cached is not None:value=_rob_valid_date(cached[name].cell(4,col).value)
+        if value is None:
+            raw=wb[name].cell(4,col).value
+            if is_formula(raw):value=_rob_valid_date(_resolve_formula_date(wb,name,raw))
+        return value
+    def put(name,mi,row,col,value,label):
+        if _rob_cell_is_writable(destination[name],row,col) and destination[name].cell(row,col).value!=value:
+            changes.append({'sheet':name,'row':row,'col':col,'month':mi+1,'label':label,'new_value':value,'skip_reason':None})
+    prior=None
+    if previous_pair and _rob_tracking_year(previous_pair[0])==tracked:
+        previous,cached=previous_pair
+        week=_hilton_previous_completed_week(cached or previous,report_month)
+        if week in previous.sheetnames:prior=(previous,cached,week)
+    for name,dst_blocks in blocks.items():
+        expected=date(destination,None,name,4)
+        snapshots=[]
+        for label,wb,cached in source_pairs:
+            if _rob_tracking_year(wb)!=tracked-1:continue
+            for sn in ROB_SHEETS:
+                if sn in wb.sheetnames and expected is not None and date(wb,cached,sn,5)==expected:
+                    snapshots.append((wb,cached,sn))
+        # Duplicate snapshots must agree; do not choose a source arbitrarily.
+        for mi,labels in dst_blocks.items():
+            is_closed=tracked==report_month.year and mi<report_month.month-1
+            candidates=list(snapshots)
+            if is_closed:
+                finalized=[(wb,cached,'wk one') for _,wb,cached in source_pairs
+                           if _rob_tracking_year(wb)==tracked-1 and 'wk one' in wb.sheetnames
+                           and date(wb,cached,'wk one',5) is not None
+                           and date(wb,cached,'wk one',5).replace(day=1)==report_month.replace(year=report_month.year-1)]
+                candidates=([prior] if prior and mi<report_month.month-2 else [])+finalized
+            for metric in ('perm rms sold','perm rm rev'):
+                dr=labels.get(metric)
+                if not dr:continue
+                for dc in (2,3,4):
+                    expected_year=year(destination,name,dc)
+                    values=[]
+                    for wb,cached,sn in candidates:
+                        sr=rows(wb,sn).get(mi,{}).get(metric)
+                        for sc in (2,3,4,5):
+                            if expected_year is not None and year(wb,sn,sc)==expected_year:
+                                value=_hilton_permanent_history_value(wb,cached,sn,sr,sc)
+                                if value is not None:values.append(value)
+                        if values and prior and wb is prior[0] and is_closed and mi<report_month.month-2:
+                            break  # Existing finalized history takes precedence.
+                    if values and max(values)-min(values)<0.005:
+                        put(name,mi,dr,dc,values[0],'Historical permanent '+metric)
+                    elif values:
+                        missing.append(f'{name} {mi+1:02d} {metric}: conflicting historical {expected_year} values')
+                    elif destination[name].cell(dr,dc).value in (None,''):
+                        missing.append(f'{name} {mi+1:02d} {metric}: no confirmed historical {expected_year} input')
+                # H is the matched historical live G. Blank historical inputs
+                # remain blank; a numeric zero is a real comparison value.
+                if not is_closed:
+                    values=[];blank_sources=0;unresolved_sources=0
+                    for wb,cached,sn in snapshots:
+                        sr=rows(wb,sn).get(mi,{}).get(metric)
+                        value=_hilton_permanent_history_value(wb,cached,sn,sr,7)
+                        if value is not None:values.append(value)
+                        elif sr and wb[sn].cell(sr,7).value in (None,''):blank_sources+=1
+                        else:unresolved_sources+=1
+                    if values and not blank_sources and not unresolved_sources and max(values)-min(values)<0.005:
+                        put(name,mi,dr,8,values[0],'Historical permanent not picked up')
+                    elif blank_sources and not values and not unresolved_sources:
+                        put(name,mi,dr,8,None,'Historical permanent not picked up (blank in source)')
+                    elif values:missing.append(f'{name} {mi+1:02d} {metric}: conflicting historical NPU values')
+                    elif unresolved_sources or not snapshots:
+                        missing.append(f'{name} {mi+1:02d} {metric}: no confirmed historical NPU reference')
+    return changes,missing
+
+
+def _hilton_weekly_permanent_history(service,hotel_id,hotel_name,workbook,report_month):
+    """Load historical references from Drive for a preview-only permanent repair."""
+    if not _hilton_has_permanent_rooms(hotel_name):return [],[]
+    tracked=_rob_tracking_year(workbook);pairs=[];notices=[];seen=set()
+    if tracked not in (report_month.year,report_month.year+1):
+        return [],['Permanent history was not repaired: the ROB year does not match this reporting period.']
+    # Date-first setup can map late weeks into the following source month.
+    for offset in (0,-1,1):
+        try:
+            month=_month_offset(report_month,offset)
+            if tracked==report_month.year:
+                historical_month=month.replace(year=month.year-1)
+                result=_hilton_find_confirmed_workbook(service,hotel_name,historical_month,next_year=False)
+                if not result:result=_hilton_find_normal_historical_anywhere(service,hotel_name,historical_month)
+                if not result:continue
+                fid,label=result[:2]
+                if fid in seen:continue
+                raw=drive_download(service,fid)
+                wb=openpyxl.load_workbook(io.BytesIO(raw),data_only=False)
+                cached=openpyxl.load_workbook(io.BytesIO(raw),data_only=True)
+            else:
+                result,error=resolve_hilton_historical_rob_for_next_year(service,hotel_id,hotel_name,month,tracked-1)
+                if not result:continue
+                fid,label,_,raw=result
+                if fid in seen:continue
+                # Historical files can be corrected between previews. Re-read
+                # the selected source instead of reusing its session byte cache.
+                raw=drive_download(service,fid)
+                wb=openpyxl.load_workbook(io.BytesIO(raw),data_only=False)
+                cached=openpyxl.load_workbook(io.BytesIO(raw),data_only=True)
+            seen.add(fid)
+            if _rob_tracking_year(wb)==tracked-1:pairs.append((label,wb,cached))
+        except Exception as exc:
+            notices.append('Permanent historical reference could not be read: '+str(exc))
+    previous_pair=None
+    if tracked==report_month.year and report_month.month>1:
+        try:
+            result,error=_hilton_previous_setup_rob(service,hotel_id,hotel_name,report_month)
+            if result:
+                raw=drive_download(service,result[0])
+                previous_pair=(openpyxl.load_workbook(io.BytesIO(raw),data_only=False),openpyxl.load_workbook(io.BytesIO(raw),data_only=True))
+        except Exception as exc:notices.append('Previous-month permanent history could not be read: '+str(exc))
+    changes,missing=_hilton_permanent_history_changes(workbook,pairs,report_month,previous_pair)
+    if changes:notices.append(f'Permanent history: {len(changes)} B–D/H inputs will be repaired from year- and date-matched references.')
+    if missing:
+        notices.append(f'Permanent history: {len(missing)} inputs lack an unambiguous saved reference; existing values were retained. '+ '; '.join(missing[:4]))
+    return changes,notices
+
+
+def _hilton_check_permanent_plan(ws,changes,srp_months,wash_months,as_of,tracked_year):
+    """Prevent a successful-looking ROB save with unprepared permanent inputs."""
+    blocks=rob_month_blocks(ws)
+    for mi,labels in blocks.items():
+        if tracked_year==as_of.year and mi+1<as_of.month:continue
+        key=(tracked_year,mi+1)
+        if key not in srp_months and key not in wash_months:continue
+        if not all(labels.get(m) for m in ('perm rms sold','perm rm rev')):
+            raise ValueError(f'{mi+1:02d}/{tracked_year}: permanent room rows could not be located by their labels. ROB was not prepared.')
+        for metric,label in (('perm rms sold','Perm Rms Sold'),('perm rm rev','Perm Rm Rev')):
+            matches=[c for c in changes if c['month']==mi+1 and c['label']==label]
+            if not matches:
+                raise ValueError(f'{mi+1:02d}/{tracked_year}: permanent rooms/revenue could not be reconciled. Check the SRP and Group Wash for matching dates and enter Permanent Daily actuals through T−2 for the current month. ROB was not prepared.')
+            c=matches[0]
+            if c.get('skip_reason') and _numeric_formula_value(ws.cell(c['row'],c['col']).value)!=c['new_value']:
+                raise ValueError(f'{mi+1:02d}/{tracked_year}: an existing manual formula blocks the permanent {metric} update. Review that cell before previewing again. ROB was not prepared.')
+
+
 def _render_hilton_weekly_property(hotels,shared_srp_file,shared_srp_context=None,batch_preview=False,batch_apply=False,inputs_visible=True):
     if not hotels:return None
     selected=list(hotels);name,fid=selected[0]
@@ -28709,7 +28904,7 @@ def _render_hilton_weekly_property(hotels,shared_srp_file,shared_srp_context=Non
         if manual['permanent_enabled']:required.extend([manual['permanent_rooms'],manual['permanent_revenue']])
         if any(v is None for v in required):needs.append('Daily T−2 totals')
     ready=not needs
-    source_fingerprint=_weekly_upload_fingerprint({'snapshot_policy':'permanent_hotels_booked_revenue_v3','as_of':hilton_as_of,'hotel':selected,'srp':srp_file,'wash':wash_files,'workbooks':wb_sels,'forecast_months':hil_forecast_months_out,'manual':hilton_manual_mtd})
+    source_fingerprint=_weekly_upload_fingerprint({'snapshot_policy':'permanent_history_and_complete_inputs_v4','as_of':hilton_as_of,'hotel':selected,'srp':srp_file,'wash':wash_files,'workbooks':wb_sels,'forecast_months':hil_forecast_months_out,'manual':hilton_manual_mtd})
     if st.session_state.get(ui_key+'hil_preview_fingerprint')!=source_fingerprint:
         for suffix in ('hil_jobs','hil_problems'):st.session_state.pop(ui_key+suffix,None)
 
@@ -28767,6 +28962,16 @@ def _render_hilton_weekly_property(hotels,shared_srp_file,shared_srp_context=Non
                 changes, rob_warns = build_hilton_rob_plan(prop['months'], wash['months'], wb[sheet], as_of=hilton_as_of, current_month_total=None if wb_type == NEXT_YEAR_ROB_TYPE else current_month_total, tracked_year=hilton_as_of.year + 1 if wb_type == NEXT_YEAR_ROB_TYPE else hilton_as_of.year, wash_days=wash.get('days'), wk1_ws=wb[ROB_SHEETS[0]] if ROB_SHEETS[0] in wb.sheetnames else None, manual_mtd=None if wb_type == NEXT_YEAR_ROB_TYPE else manual_mtd, hotel_name=name, srp_days=prop.get('days'))
                 for w in rob_warns:
                     problems.append(f'{name} — ROB ({file_name}): {w}')
+                if _hilton_has_permanent_rooms(name):
+                    try:
+                        _hilton_check_permanent_plan(wb[sheet], changes, prop['months'], wash['months'], hilton_as_of,
+                                                     hilton_as_of.year + 1 if wb_type == NEXT_YEAR_ROB_TYPE else hilton_as_of.year)
+                    except ValueError as exc:
+                        problems.append(f'{name} — {wb_type}: {exc}')
+                        continue
+                    history_changes, history_notices = _hilton_weekly_permanent_history(svc, fid, name, wb, report_month)
+                    changes.extend(history_changes)
+                    problems.extend(f'{name} — {wb_type}: {notice}' for notice in history_notices)
                 writable_changes = [c for c in changes if not c.get('skip_reason')]
                 if wb_type == NEXT_YEAR_ROB_TYPE and (not writable_changes):
                     problems.append(f'{name} — {report_month.year + 1} ROB: the SRP / Group Wash exports contain no writable next-year values. The workbook was not queued for saving, preventing a blank Hilton ROB update.')
@@ -28798,7 +29003,7 @@ def _render_hilton_weekly_property(hotels,shared_srp_file,shared_srp_context=Non
     expected=[f'Forecast ({hilton_as_of:%b %Y})' if label=='Forecast' else label for label in wb_sels]
     if 'Forecast' in wb_sels:expected.extend(f'Forecast ({_month_offset(hilton_as_of,offset):%b %Y})' for offset in range(1,int(hil_forecast_months_out or 0)+1))
     missing_reports=[label for label in expected if label not in labels] if attempted else []
-    blocked=bool(attempted and 'ROB' in wb_sels and 'ROB' not in labels)
+    blocked=bool(attempted and any(label in wb_sels and label not in labels for label in ('ROB',NEXT_YEAR_ROB_TYPE)))
 
     def save_current_preview():
         if st.session_state.get(ui_key+'hil_preview_fingerprint')!=source_fingerprint:raise ValueError('The uploads or Daily entries changed. Preview again before saving.')
